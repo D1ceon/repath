@@ -177,7 +177,7 @@ void LiquidCrystal_I2C::createChar(uint8_t location, const char *charmap) {
 }
 
 void LiquidCrystal_I2C::command(uint8_t value) {
-	transferByte(value, false);
+	if (transferByte(value, false) != 0) return;
 	// Bit zero is ignored by Return Home.
 	if (value == ClearDisplay || (value & 0xFE) == ReturnHome) {
 		delay(2);
@@ -187,28 +187,31 @@ void LiquidCrystal_I2C::command(uint8_t value) {
 }
 
 size_t LiquidCrystal_I2C::write(uint8_t value) {
-	transferByte(value, true);
+	if (transferByte(value, true) != 0) return 0;
 	delayMicroseconds(50);
 	return 1;
 }
 
-void LiquidCrystal_I2C::writePort(uint8_t pins) {
+uint8_t LiquidCrystal_I2C::writePort(uint8_t pins) {
 	if (lightEnabled_) pins |= BacklightPin;
 	Wire.beginTransmission(i2cAddress_);
 	Wire.write(pins);
-	Wire.endTransmission();
+	return Wire.endTransmission();
 }
 
-void LiquidCrystal_I2C::latchNibble(uint8_t nibble, bool characterData) {
+uint8_t LiquidCrystal_I2C::latchNibble(uint8_t nibble, bool characterData) {
 	uint8_t pins = (nibble & 0x0F) << 4;
 	if (characterData) pins |= RegisterSelectPin;
-	writePort(pins);
-	writePort(pins | EnablePin);
+	uint8_t status = writePort(pins);
+	if (status != 0) return status;
+	status = writePort(pins | EnablePin);
+	if (status != 0) return status;
 	delayMicroseconds(1);
-	writePort(pins);
+	return writePort(pins);
 }
 
-void LiquidCrystal_I2C::transferByte(uint8_t value, bool characterData) {
-	latchNibble(value >> 4, characterData);
-	latchNibble(value & 0x0F, characterData);
+uint8_t LiquidCrystal_I2C::transferByte(uint8_t value, bool characterData) {
+	uint8_t status = latchNibble(value >> 4, characterData);
+	if (status != 0) return status;
+	return latchNibble(value & 0x0F, characterData);
 }

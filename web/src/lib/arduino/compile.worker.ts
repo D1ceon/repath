@@ -243,8 +243,21 @@ async function compile({ source, includes }: CompileRequest, progress: (stage: '
 	if (fresh) progress('download');
 	const { version, headers, link, extras, libraries } = await loadManifest();
 
+	// A header named only through a macro (`#define LCD <LiquidCrystal_I2C.h>` then `#include LCD`)
+	// is in no `#include` line. Only a `#define` line that spells the header in brackets or quotes
+	// counts, its backslash-continued lines joined first: a name in a comment or another file's name
+	// (`MyServo.h`) does not. A string on such a line that happens to spell one does, at the cost of
+	// compiling a library the link then leaves out.
+	const defines = source
+		.replace(/\r\n?/g, '\n')
+		.replace(/\\[^\S\n]*\n/g, '')
+		.replace(commentsAndLiterals, (token) => (token.startsWith('/') ? ' ' : token))
+		.split('\n')
+		.filter((line) => /^\s*#\s*define\b/.test(line))
+		.join('\n');
+	const named = (header: string) => defines.includes(`<${header}>`) || defines.includes(`"${header}"`);
 	const used = Object.entries(libraries).filter(([, library]) =>
-		library.headers.some((header) => includes.includes(header))
+		library.headers.some((header) => includes.includes(header) || named(header))
 	);
 	const sources = used.flatMap(([name, library]) => library.sources.map((file) => `libraries/${name}/${file}`));
 	// Everything in parallel; the first time this is the whole download.

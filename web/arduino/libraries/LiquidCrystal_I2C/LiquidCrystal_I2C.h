@@ -59,9 +59,9 @@ public:
 	void printstr(const char str[]) { print(str); }
 
 private:
-	void writePort(uint8_t pins);
-	void latchNibble(uint8_t nibble, bool characterData);
-	void transferByte(uint8_t value, bool characterData);
+	uint8_t writePort(uint8_t pins);
+	uint8_t latchNibble(uint8_t nibble, bool characterData);
+	uint8_t transferByte(uint8_t value, bool characterData);
 
 	uint8_t i2cAddress_;
 	uint8_t columnCount_;

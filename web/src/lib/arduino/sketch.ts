@@ -74,75 +74,281 @@ interface Item {
  */
 export function prepareArduinoSketch(sketch: string): string {
 	const masked = sketch.replace(commentsAndLiterals, blank);
-	const { code, conditionals } = preprocess(masked);
+	// Comments blanked but literals kept, for copying a directive whose condition has one.
+	const uncommented = sketch.replace(commentsAndLiterals, (token) => (token.startsWith('/') ? blank(token) : token));
+	// A block comment that runs on from a directive's line continues the directive, as a backslash does.
+	const runOn = [...sketch.matchAll(commentsAndLiterals)]
+		.filter((m) => m[0].startsWith('/*') && m[0].includes('\n'))
+		.map((m) => [m.index, m.index + m[0].length]);
+	const inComment = (at: number) => runOn.some(([start, end]) => at >= start && at < end);
+	const { code, blocks, branches } = preprocess(masked, uncommented, inComment);
 	const items = topLevel(code, sketch);
 	const macros = [...masked.matchAll(/^[^\S\n]*#[^\S\n]*define[^\S\n]+(\w+)((?:\\\r?\n|[^\n])*)/gm)];
-	const inConditional = (at: number) => conditionals.find(([start, end]) => at >= start && at < end);
+	const undefined_ = new Set([...masked.matchAll(/^[^\S\n]*#[^\S\n]*undef[^\S\n]+(\w+)/gm)].map((m) => m[1]));
+	const includes = [...masked.matchAll(/^[^\S\n]*#[^\S\n]*include\b/gm)].map((m) => m.index);
+	/** Whether an `#include` starts in `[from, to)`: the first at or after `from`, by binary search. */
+	const includesIn = (from: number, to: number) => {
+		let low = 0;
+		let high = includes.length;
+		while (low < high) {
+			const middle = (low + high) >> 1;
+			if (includes[middle] < from) low = middle + 1;
+			else high = middle;
+		}
+		return low < includes.length && includes[low] < to;
+	};
+
+	/** The `#if` blocks a position is in, outermost first, each with the branch it is in. */
+	const pathAt = (at: number) => {
+		// The last run starting at or before `at`: `branches` is in order, so a binary search.
+		let low = 0;
+		let high = branches.length - 1;
+		while (low < high) {
+			const middle = (low + high + 1) >> 1;
+			if (branches[middle].at <= at) low = middle;
+			else high = middle - 1;
+		}
+		return branches[low].path;
+	};
+	/** How many of the outermost blocks two paths share, in the same branch of each. */
+	const shared = (a: Level[], b: Level[]) => {
+		let k = 0;
+		while (k < a.length && k < b.length && a[k].id === b[k].id && a[k].branch === b[k].branch) k++;
+		return k;
+	};
+	/** Whether code at `a` is seen whenever code at `b` is: every block `a` is in, `b` is in too. */
+	const visible = (a: Level[], b: Level[]) => shared(a, b) === a.length;
+	/** Whether code at `a` and at `b` can be compiled together: not in two branches of one block. */
+	const compatible = (a: Level[], b: Level[]) => {
+		const k = shared(a, b);
+		return k === a.length || k === b.length || a[k].id !== b[k].id;
+	};
 	/**
-	 * The line an item starts on, or the start of the `#if` block around it; the item itself
-	 * when its line starts with something else (the end of a comment, say), which may not be split.
+	 * The line an item starts on, or, seen from `path`, the start of the outermost `#if` block
+	 * around it that `path` is not in; the item itself when its line starts with something else
+	 * (the end of a comment, say), which may not be split.
 	 */
-	const above = (at: number) => {
-		const target = inConditional(at)?.[0] ?? at;
+	const above = (at: number, path: Level[] = []) => {
+		const own = pathAt(at);
+		const k = shared(own, path);
+		const target = own.length > k ? blocks[own[k].id][0] : at;
 		const start = lineStart(sketch, target);
 		return /\S/.test(sketch.slice(start, target)) ? target : start;
 	};
-	/** The line after an item ends, or the end of the `#if` block around it. */
-	const below = (at: number) => inConditional(at)?.[1] ?? nextLine(sketch, at);
+	/**
+	 * The line after an item ends, or, seen from `path`, the end of the outermost `#if` block
+	 * around it that `path` is not in; the item's own end when more code follows it on that line
+	 * (`struct C {}; void setup() { draw(C{}); }`), which a use may be on.
+	 */
+	const below = (at: number, path: Level[] = []) => {
+		const own = pathAt(at);
+		const k = shared(own, path);
+		if (own.length > k) return blocks[own[k].id][1];
+		const next = nextLine(sketch, at);
+		return /\S/.test(code.slice(at, next)) ? at : next;
+	};
 
-	const definitions = items.filter((item) => item.definition && !inConditional(item.start));
+	const definitions = items.filter((item) => item.definition);
 	if (definitions.length === 0) return header(1) + sketch;
-	const first = above(definitions[0].start);
+	const first = above((definitions.find((item) => pathAt(item.start).length === 0) ?? definitions[0]).start);
 
-	const insertions: Array<[number, string]> = [];
-	const defaults: Array<[number, number]> = [];
-	for (const item of definitions) {
-		const fn = item.definition!;
-		// Not above where the sketch declares anything the signature names, in code or as a macro.
-		// Searching for uses only below that also tells overloads apart when one takes a type
-		// declared later.
+	// For each function and declaration: the blocks it is in, the first place its prototype may go,
+	// and whether a prototype for it may go outside its blocks at all.
+	const makePlan = (fn: Signature) => {
+		const path = pathAt(fn.start);
+		const tested = new Set(path.flatMap((level) => level.directives).flatMap((line) => line.match(/[A-Za-z_]\w*/g) ?? []));
+		// A copy of an `#if` means what it does only if its macros mean the same everywhere: none
+		// undefined or defined twice. And only a directive with its condition is copied (one a
+		// backslash or a comment carries on to the next line arrives joined from `preprocess`).
+		const copyable =
+			[...tested].every((name) => !undefined_.has(name) && macros.filter((m) => m[1] === name).length <= 1) &&
+			path.every((level) => level.directives.every((line) => /^\s*#\s*(?:(?:if|ifdef|ifndef|elif)\s+\S|else\b)/.test(line)));
+		// Not above where the sketch declares anything the signature names, in code or as a macro,
+		// nor above a macro its `#if` tests. Searching for uses only below that also tells
+		// overloads apart when one takes a type declared later.
 		let from = 0;
+		for (const name of tested) {
+			const macro = macros.find((m) => m[1] === name && m.index < fn.start);
+			if (macro) from = Math.max(from, below(macro.index + macro[0].length, path));
+		}
 		for (const name of fn.needs) {
 			const declares = new RegExp(`\\b(?:struct|class|union|enum)\\s+${name}\\b|\\b${name}\\s*[=;,[{}]|\\(\\s*\\*\\s*${name}\\s*\\)`);
-			const declaration = items.find(
+			const candidates = items.filter(
 				(other) =>
-					other.start < fn.start && !other.definition && declares.test(code.slice(other.start, other.end))
+					other.start < fn.start &&
+					!other.definition &&
+					compatible(pathAt(other.start), path) &&
+					declares.test(code.slice(other.start, other.end))
 			);
-			if (declaration) from = Math.max(from, below(declaration.end));
-			const macro = macros.find((m) => m[1] === name && m.index < fn.start);
-			if (macro) from = Math.max(from, below(macro.index + macro[0].length));
+			// The first the function always sees; failing that, the first it may.
+			const declaration = candidates.find((other) => visible(pathAt(other.start), path)) ?? candidates[0];
+			if (declaration) from = Math.max(from, below(declaration.end, path));
+			const macro = macros.find((m) => m[1] === name && m.index < fn.start && compatible(pathAt(m.index), path));
+			if (macro) from = Math.max(from, below(macro.index + macro[0].length, path));
 		}
-		const use = firstUse(code, fn.name, from, fn.start);
+		// A `#define` inside a function body would put the prototype in it: after the body instead.
+		const within = items.find((item) => from > item.start && from < item.end);
+		if (within) from = Math.max(from, below(within.end, path));
+		return { fn, path, from, copyable };
+	};
+	type Plan = ReturnType<typeof makePlan>;
+	const plans = definitions.map(({ definition }) => makePlan(definition!));
+	const declarations = items.flatMap((item) => (item.declaration ? [makePlan(item.declaration)] : []));
+	const planOf = new Map(plans.map((plan) => [plan.fn, plan]));
+	/**
+	 * The prototype of a function at `at`, in a copy of the blocks it is in that `at` is not; or
+	 * null where that cannot be: `at` is in a block the function is not, the copy would not
+	 * mean the same, or it would be read before an `#include` above the function, which may
+	 * define what the copy tests or the signature names.
+	 */
+	const prototypeAt = (plan: Plan, at: number) => {
+		const here = pathAt(at);
+		if (!visible(here, plan.path)) return null;
+		const outside = plan.path.slice(here.length);
+		if (outside.length === 0) return prototype(sketch, plan.fn);
+		if (!plan.copyable || includesIn(at, plan.fn.start)) return null;
+		return guarded(prototype(sketch, plan.fn), outside);
+	};
+	/** Which function's prototype took each declaration the sketch writes itself, so no other takes it too. */
+	const takenBy = new Map<Signature, Signature>();
+	/**
+	 * The function's prototype at `at`, after copies of the declarations the sketch writes of it
+	 * itself between `at` and the definition when they hold default arguments: a default may be
+	 * given in one and the rest in the definition (`int f(int a, int b = 2);` then
+	 * `int f(int a = 1, int b) {…}`), and they must stay in that order. With the default arguments
+	 * to take off where they were, and the declarations taken; null if the prototype cannot go
+	 * there. When a declaration cannot go there, the prototype goes alone, as it always did.
+	 */
+	const prototypesAt = (plan: Plan, at: number) => {
+		const alone = prototypeAt(plan, at);
+		if (alone === null) return null;
+		const single = { text: alone, blanks: plan.fn.defaults, taken: [] as Signature[] };
+		const own = declarations.filter(
+			(other) =>
+				other.fn.name === plan.fn.name &&
+				other.fn.types.join() === plan.fn.types.join() &&
+				other.fn.start >= at &&
+				other.fn.start < plan.fn.start &&
+				compatible(other.path, plan.path) &&
+				(takenBy.get(other.fn) ?? plan.fn) === plan.fn
+		);
+		if (!own.some((other) => other.fn.defaults.length > 0)) return single;
+		const texts = own.map((other) => (other.from <= at ? prototypeAt(other, at) : null));
+		if (texts.includes(null)) return single;
+		return {
+			text: [...texts, alone].join('\n'),
+			blanks: [...own, plan].flatMap((other) => other.fn.defaults),
+			taken: own.map((other) => other.fn)
+		};
+	};
+	const place = (insertion: Insertion) => {
+		for (const declaration of insertion.taken) takenBy.set(declaration, insertion.fn);
+		return insertion;
+	};
+
+	/** The prototypes to add: where, in what order among others there, and for which function. */
+	interface Insertion {
+		at: number;
+		order: number;
+		fn: Signature;
+		text: string;
+		blanks: Array<[number, number]>;
+		taken: Signature[];
+	}
+	const insertions: Insertion[] = [];
+	for (const plan of plans) {
+		const { fn, path, from } = plan;
+		// The first use that can be compiled along with the function: not one in another branch.
+		let use = -1;
+		for (let after = from; (use = firstUse(code, fn.name, after, fn.start)) !== -1; after = use + 1) {
+			if (compatible(pathAt(use), path)) break;
+		}
 		const user = items.find((other) => use >= other.start && use < other.end);
-		let anchor = use === -1 ? Infinity : above(user?.start ?? use);
+		// Just above the use's line, or the block around it the function is not in: inside any
+		// block the two share, below an `#include` or a type that has.
+		let anchor = use === -1 ? Infinity : above(user?.start ?? use, path);
 		let usedAt = use === -1 ? Infinity : use;
 		// A macro that calls it may be used anywhere below: as early as the first function.
 		const caller = macros.find((m) => m.index < fn.start && new RegExp(`\\b${fn.name}\\b`).test(m[2]));
-		if (caller) {
+		// In a block, where the macro is used is anybody's guess: only a direct use counts there.
+		if (caller && path.length === 0) {
 			anchor = Math.min(anchor, first);
 			usedAt = Math.min(usedAt, caller.index);
 		}
 		if (anchor === Infinity) continue;
-		// The sketch's own declaration does instead, if the compiler sees it before the use.
+		// The sketch's own declaration does instead, if the compiler sees it before the use
+		// whenever it sees the function.
 		const declared = items.some(
 			(other) =>
 				other.declaration?.name === fn.name &&
 				other.declaration.types.join() === fn.types.join() &&
 				other.start < usedAt &&
-				!inConditional(other.start)
+				visible(pathAt(other.start), path)
 		);
 		if (declared) continue;
-		insertions.push([Math.max(from, Math.min(first, anchor)), prototype(sketch, fn)]);
-		defaults.push(...fn.defaults);
+		// Where the IDE puts it, above the first function, unless that is outside a block the use shares.
+		const at = Math.max(from, pathAt(anchor).length > 0 ? anchor : Math.min(first, anchor));
+		const placed = prototypesAt(plan, at);
+		if (placed === null) continue;
+		insertions.push(place({ at, order: insertions.length, fn, ...placed }));
+	}
+	// A default argument moves to the prototype, and a name in it is looked up there: a sketch
+	// function it calls (`void tick(int v = initial())`) must be declared above that prototype.
+	// One that is not gets its own prototype just before it, or has its own moved there; and so
+	// on down a chain of them. Only when nothing by that name is declared there yet: which overload
+	// a call means is the compiler's to say.
+	const byName = new Map<string, Plan[]>();
+	for (const plan of plans) byName.set(plan.fn.name, [...(byName.get(plan.fn.name) ?? []), plan]);
+	// A worklist: each prototype placed or moved has its default arguments looked at again. A cycle,
+	// which no order could satisfy anyway, stops at the cap.
+	const work = [...insertions];
+	for (let done = 0, cap = 8 * (definitions.length + 1); work.length > 0 && done < cap; done++) {
+		const placed = work.shift()!;
+		/** Whether something at `path` is declared wherever the prototype being looked at is. */
+		const seenBy = (path: Level[]) => visible(path, planOf.get(placed.fn)!.path);
+		// Each default argument moved, the definition's and those of declarations taken with it.
+		for (const [start, end] of placed.blanks) {
+			const named = new Set(code.slice(start, end).match(/[A-Za-z_]\w*/g));
+			for (const name of named) {
+				const overloads = byName.get(name);
+				if (!overloads || name === placed.fn.name || firstUse(code, name, start, end) === -1) continue;
+				const seen =
+					declarations.some((plan) => plan.fn.name === name && plan.fn.start < placed.at && seenBy(plan.path)) ||
+					overloads.some((plan) => plan.fn.start < placed.at && seenBy(plan.path)) ||
+					insertions.some(
+						(other) =>
+							other.fn.name === name &&
+							(other.at < placed.at || (other.at === placed.at && other.order < placed.order)) &&
+							seenBy(planOf.get(other.fn)!.path)
+					);
+				if (seen) continue;
+				// Only ones defined below: one above keeps its default arguments where its callers see them.
+				for (const callee of overloads) {
+					if (callee.fn.start < placed.at) continue;
+					const texts = prototypesAt(callee, placed.at);
+					if (texts === null) continue;
+					const moving = { at: placed.at, order: placed.order - 0.5, ...texts };
+					let own = insertions.find((other) => other.fn === callee.fn);
+					if (own) Object.assign(own, moving);
+					else {
+						own = { ...moving, fn: callee.fn };
+						insertions.push(own);
+					}
+					work.push(place(own));
+				}
+			}
+		}
 	}
 	if (insertions.length === 0) return header(1) + sketch;
 
 	let body = sketch;
-	for (const [start, end] of defaults) body = body.slice(0, start) + blank(body.slice(start, end)) + body.slice(end);
-	insertions.sort((a, b) => a[0] - b[0]);
+	for (const [start, end] of insertions.flatMap((insertion) => insertion.blanks)) {
+		body = body.slice(0, start) + blank(body.slice(start, end)) + body.slice(end);
+	}
+	insertions.sort((a, b) => a.at - b.at || a.order - b.order);
 	let out = '#include <Arduino.h>\n';
 	let at = 0;
-	for (const [position, text] of insertions) {
+	for (const { at: position, text } of insertions) {
 		if (position > at) out += header(lineOf(body, at), false) + body.slice(at, position);
 		// Mid-line, after code that may not be split: the line goes on below, its number kept.
 		if (!out.endsWith('\n')) out += '\n';
@@ -156,6 +362,28 @@ function header(line: number, include = true): string {
 	return (include ? '#include <Arduino.h>\n' : '') + `#line ${line} "sketch.ino"\n`;
 }
 
+/** `text` inside a copy of the `#if` branches `levels`: `#ifdef A`, then `#else`, then text, `#endif`. */
+function guarded(text: string, levels: Level[]): string {
+	if (levels.length === 0) return text;
+	const opens = levels
+		.flatMap((level) => level.directives)
+		.map((line) => line.replace(/[^\S\n]+$/gm, '').replace(/\n?$/, '\n'));
+	return opens.join('') + text + '\n#endif'.repeat(levels.length);
+}
+
+/** One `#if` block a position is in: which block, which of its branches, and the directives up to that one. */
+interface Level {
+	id: number;
+	branch: number;
+	directives: string[];
+}
+
+/** A run of the sketch from `at` on, and the `#if` blocks it is in: see `preprocess`. */
+interface Branch {
+	at: number;
+	path: Level[];
+}
+
 const lineOf = (text: string, at: number) => text.slice(0, at).split('\n').length;
 const lineStart = (text: string, at: number) => text.lastIndexOf('\n', at - 1) + 1;
 const nextLine = (text: string, at: number) => {
@@ -165,38 +393,79 @@ const nextLine = (text: string, at: number) => {
 
 /**
  * Blanks the preprocessor's lines (with their continuations) and the inside of
- * `#if 0` blocks, and lists the top-level `#if … #endif` blocks: a function
- * defined in one may not exist, and a prototype must not land in one.
+ * `#if 0` blocks, and lists every `#if … #endif` block, from its `#if` line to
+ * the end of its `#endif` line: a function defined in one may not exist. Each
+ * `branches` entry starts where an `#if`, `#elif`, `#else` or `#endif` line
+ * ends, with the blocks the code from there is in, and their directives (from
+ * `uncommented`) up to the branch it is in.
  */
-function preprocess(masked: string): { code: string; conditionals: Array<[number, number]> } {
+function preprocess(
+	masked: string,
+	uncommented: string,
+	inComment: (at: number) => boolean
+): { code: string; blocks: Array<[number, number]>; branches: Branch[] } {
 	let code = '';
-	const conditionals: Array<[number, number]> = [];
+	const blocks: Array<[number, number]> = [];
+	const branches: Branch[] = [{ at: 0, path: [] }];
 	/** For each open `#if`: whether its current branch is dead. */
 	const open: boolean[] = [];
-	let outer = 0;
+	/** For each open `#if`: the block and its branch so far. */
+	const chain: Level[] = [];
 	let continued = false;
+	/** Whether a continued line goes on with an `#if`, `#elif` or `#else`. */
+	let extending = false;
+	/** Whether the line before ended inside a comment rather than with a backslash. */
+	let commented = false;
+	/** The block an `#endif` closed, while a backslash or a comment carries that line on. */
+	let closing: number | null = null;
 	for (const line of masked.match(/[^\n]*\n?/g)!) {
 		const at = code.length;
+		const text = uncommented.slice(at, at + line.length);
 		const directive: RegExpExecArray | null = continued ? null : /^\s*#\s*(\w*)\s*(.*?)\s*$/.exec(line);
 		const dead = open.includes(true);
+		let changed = false;
+		let opening = false;
 		if (directive) {
 			const [, word, rest] = directive;
 			if (/^if(n?def)?$/.test(word)) {
-				if (open.length === 0) outer = at;
 				open.push(word === 'if' && rest === '0');
+				chain.push({ id: blocks.length, branch: 0, directives: [text] });
+				blocks.push([at, masked.length]);
+				changed = opening = true;
 			} else if (word === 'endif' && open.length > 0) {
 				open.pop();
-				if (open.length === 0) conditionals.push([outer, at + line.length]);
+				closing = chain.pop()!.id;
+				blocks[closing][1] = at + line.length;
+				changed = true;
 			} else if ((word === 'else' || word === 'elif') && open.length > 0) {
 				// The branch after an `#if 0` is the live one; any other is taken as it stands.
 				open[open.length - 1] = false;
+				const level = chain[chain.length - 1];
+				level.branch++;
+				level.directives.push(text);
+				changed = opening = true;
 			}
+		} else if (continued && closing !== null) {
+			blocks[closing][1] = at + line.length;
+		} else if (continued && extending) {
+			const { directives } = chain[chain.length - 1];
+			// Joined by a comment, the two lines are one: a copy has no backslash to keep them so.
+			const last = directives[directives.length - 1];
+			directives[directives.length - 1] = (commented ? last.replace(/\r?\n$/, ' ') : last) + text;
+			changed = opening = true;
+		}
+		if (changed) {
+			branches.push({ at: at + line.length, path: chain.map((level) => ({ ...level, directives: [...level.directives] })) });
 		}
 		code += directive || continued || dead ? blank(line) : line;
-		continued = (directive !== null || continued) && /\\\s*$/.test(line);
+		const backslash = /\\\s*$/.test(line);
+		const directed: boolean = directive !== null || continued;
+		commented = directed && !backslash && line.endsWith('\n') && inComment(at + line.length - 1);
+		continued = directed && (backslash || commented);
+		extending = continued && opening;
+		if (!continued) closing = null;
 	}
-	if (open.length > 0) conditionals.push([outer, code.length]);
-	return { code, conditionals };
+	return { code, blocks, branches };
 }
 
 /** The top-level items of `code`, the sketch with comments, literals and directives blanked. */
@@ -293,9 +562,11 @@ function signature(code: string, sketch: string, from: number, to: number): Sign
 	}
 	// `String s("text");` is a variable: its literal was blanked out of `code`, leaving `()`.
 	const inside = sketch.slice(from + open + 1, last).replace(commentsAndLiterals, (t) => (t.startsWith('/') ? '' : t));
-	if (types.length === 0 && /\S/.test(inside)) return null;
+	// `void tick(void)` is the C spelling of no parameters, not an argument.
+	if (types.length === 0 && /\S/.test(inside) && !/^\s*void\s*$/.test(inside)) return null;
 	needs.delete(name);
-	return { name, start: from, end: last + 1, types, defaults, needs: [...needs] };
+	// The prototype ends where the declarator does: `noexcept` after the `)` must stay with it.
+	return { name, start: from, end: from + text.trimEnd().length, types, defaults, needs: [...needs] };
 }
 
 /**

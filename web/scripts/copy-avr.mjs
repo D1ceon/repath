@@ -13,9 +13,9 @@
 // Blink does not carry Serial's interrupts, and a sketch can define an
 // interrupt a library it does not use would also define.
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { loadEnv } from 'vite';
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -125,6 +125,66 @@ function archive(members) {
 	]);
 }
 
+/** How long to wait for another run's publish lock before giving up (ms). */
+const LOCK_WAIT_MS = 30_000;
+/** A lock older than this is assumed left behind by a killed run (ms). */
+const LOCK_STALE_MS = 60_000;
+/** Delay between lock retries: short enough not to slow a queued run, gentle on the filesystem. */
+const LOCK_POLL_MS = 50;
+
+/**
+ * Serializes publishing a version folder, updating manifest.json and pruning old
+ * folders so two concurrent runs with different outputs cannot delete each other's
+ * published version while manifest.json still names it.
+ */
+function withPublishLock(fn) {
+	const lock = join(root, '.publish.lock');
+	// Who holds it, so a run releases only its own lock and never one taken over from it as stale.
+	const owner = join(lock, 'owner');
+	const token = `${process.pid}-${randomUUID()}`;
+	const deadline = Date.now() + LOCK_WAIT_MS;
+	const wait = new Int32Array(new SharedArrayBuffer(4));
+	while (true) {
+		try {
+			mkdirSync(lock);
+			writeFileSync(owner, token);
+			break;
+		} catch (error) {
+			if (error?.code !== 'EEXIST') throw error;
+			if (Date.now() >= deadline) {
+				throw new Error(`Timed out waiting for ${lock}. Remove it if no other copy-avr run is active.`);
+			}
+			try {
+				if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) {
+					// Claimed by renaming, which only one waiting run can do. Another run may have
+					// taken the lock afresh since it was looked at: that one is put back, not removed.
+					const claimed = `${lock}.stale-${token}`;
+					renameSync(lock, claimed);
+					if (Date.now() - statSync(claimed).mtimeMs > LOCK_STALE_MS) rmSync(claimed, { recursive: true, force: true });
+					else renameSync(claimed, lock);
+					continue;
+				}
+			} catch (statError) {
+				// The holder released the lock between mkdirSync and statSync: retry immediately.
+				if (statError?.code === 'ENOENT') continue;
+				throw statError;
+			}
+			Atomics.wait(wait, 0, 0, LOCK_POLL_MS);
+		}
+	}
+	try {
+		return fn();
+	} finally {
+		let held = false;
+		try {
+			held = readFileSync(owner, 'utf8') === token;
+		} catch {
+			// Gone already: nothing of this run's to remove.
+		}
+		if (held) rmSync(lock, { recursive: true, force: true });
+	}
+}
+
 function main() {
 	if (!existsSync(pkg)) throw new Error('@horang-corp/avr-gcc-wasm is not installed: run npm install in web/.');
 	const version = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8')).version;
@@ -206,23 +266,25 @@ function main() {
 			});
 	walk(out);
 	listing.version = hash.digest('hex').slice(0, 12);
-	// Publish: the version's folder first, then the manifest that names it, replaced in one step.
-	// Another run that made the same files has published them already.
-	const published = join(root, listing.version);
-	try {
-		renameSync(out, published);
-	} catch (error) {
-		if (!existsSync(published)) throw error;
-		rmSync(out, { recursive: true, force: true });
-	}
-	// The notice stays beside the manifest too, where someone looking for it starts.
-	cpSync(join(published, 'NOTICE.md'), join(root, 'NOTICE.md'));
-	writeFileSync(join(root, `.manifest-${process.pid}.json`), JSON.stringify(listing));
-	renameSync(join(root, `.manifest-${process.pid}.json`), join(root, 'manifest.json'));
-	// Older versions go: a page still on one finds it missing and starts again on this one.
-	for (const entry of readdirSync(root)) {
-		if (/^[0-9a-f]{12}$/.test(entry) && entry !== listing.version) rmSync(join(root, entry), { recursive: true, force: true });
-	}
+	withPublishLock(() => {
+		// Publish: the version's folder first, then the manifest that names it, replaced in one step.
+		// Another run that made the same files has published them already.
+		const published = join(root, listing.version);
+		try {
+			renameSync(out, published);
+		} catch (error) {
+			if (!existsSync(published)) throw error;
+			rmSync(out, { recursive: true, force: true });
+		}
+		// The notice stays beside the manifest too, where someone looking for it starts.
+		cpSync(join(published, 'NOTICE.md'), join(root, 'NOTICE.md'));
+		writeFileSync(join(root, `.manifest-${process.pid}.json`), JSON.stringify(listing));
+		renameSync(join(root, `.manifest-${process.pid}.json`), join(root, 'manifest.json'));
+		// Older versions go: a page still on one finds it missing and starts again on this one.
+		for (const entry of readdirSync(root)) {
+			if (/^[0-9a-f]{12}$/.test(entry) && entry !== listing.version) rmSync(join(root, entry), { recursive: true, force: true });
+		}
+	});
 	console.log(`static/avr: ${headers.length} headers, ${objects.length} objects archived, ${Object.keys(libraries).join(', ')}`);
 }
 

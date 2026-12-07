@@ -102,6 +102,14 @@ void loop() {
 		settling = setTimeout(flushTyped, 350);
 	}
 
+	/**
+	 * Ctrl+S in the box: the window's save handler serializes the circuit at once, so what
+	 * was typed in the last moment goes to the chip first. This runs before that handler does.
+	 */
+	function saveShortcut(event: KeyboardEvent) {
+		if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 's') flushTyped();
+	}
+
 	/** Leaving the box saves what was typed; Compile also saves the starting example. */
 	function saveSketch(typed = true) {
 		flushTyped();
@@ -232,6 +240,7 @@ void loop() {
 			value={sketch}
 			oninput={(event) => type(event.currentTarget.value)}
 			onblur={() => saveSketch()}
+			onkeydown={saveShortcut}
 			style={height === null ? undefined : `height: ${height}px`}
 			class="min-h-[10lh] max-h-[40lh] w-full resize-none rounded-t-control border border-b-0 border-border bg-canvas px-2 py-1.5 font-mono text-3xs leading-normal text-fg outline-none field"
 		/>

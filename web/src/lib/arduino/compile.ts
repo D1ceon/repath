@@ -26,7 +26,11 @@ export const LIBRARIES = ['EEPROM', 'LiquidCrystal_I2C', 'SPI', 'Servo', 'Wire']
  * scripts/copy-avr.mjs), or the address in VITE_COMPILER_URL when a build sets it,
  * a CDN or a separate build of the toolchain say. The worker reads manifest.json
  * there and the files under it, so a host other than the site's must allow
- * cross-origin reads (Access-Control-Allow-Origin).
+ * cross-origin reads (Access-Control-Allow-Origin). Setting VITE_COMPILER_URL
+ * makes the page import and run JavaScript and WebAssembly from that host when
+ * Compile is pressed, so only use a host you control and keep it in step with the
+ * repath release. The manifest version check only checks syntax, not that the
+ * bytes belong to this release.
  */
 const COMPILER_URL = () => {
 	const own = import.meta.env.VITE_COMPILER_URL as string | undefined;
@@ -41,7 +45,12 @@ const DOWNLOAD_TIMEOUT = 600_000;
 
 let worker: Worker | undefined;
 let nextId = 1;
-/** One at a time: the worker runs one tool at a time anyway. */
+/**
+ * One at a time: the worker runs one tool at a time anyway. A job already sent to the
+ * worker keeps its place when its signal aborts: stopping it would mean terminating the
+ * worker and with it the compiler it downloaded, while letting it finish costs the next
+ * Compile a second or two, and never more than the timeouts below.
+ */
 let queue: Promise<unknown> = Promise.resolve();
 let loaded = false;
 
