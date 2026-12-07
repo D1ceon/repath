@@ -269,11 +269,33 @@ export function prepareArduinoSketch(sketch: string): string {
 		let anchor = use === -1 ? Infinity : above(user?.start ?? use, path);
 		let usedAt = use === -1 ? Infinity : use;
 		// A macro that calls it may be used anywhere below: as early as the first function.
-		const caller = macros.find((m) => m.index < fn.start && new RegExp(`\\b${fn.name}\\b`).test(m[2]));
-		// In a block, where the macro is used is anybody's guess: only a direct use counts there.
-		if (caller && path.length === 0) {
-			anchor = Math.min(anchor, first);
-			usedAt = Math.min(usedAt, caller.index);
+		const mentions = new RegExp(`\\b${fn.name}\\b`);
+		const caller = macros.find(
+			(m) => m.index < fn.start && mentions.test(m[2]) && (path.length === 0 || visible(pathAt(m.index), path))
+		);
+		if (caller) {
+			if (path.length === 0) {
+				anchor = Math.min(anchor, first);
+				usedAt = Math.min(usedAt, caller.index);
+			} else {
+				// Inside a block, keep the prototype inside the shared block: at the first
+				// function after the macro in the function's block, or right after the macro.
+				const callerEnd = caller.index + caller[0].length;
+				const next = definitions.find(
+					(item) => item.end > caller.index && item.start < fn.start && visible(path, pathAt(item.start))
+				);
+				let macroAnchor = next ? above(next.start, path) : -1;
+				if (macroAnchor === -1 && /\S/.test(code.slice(callerEnd, fn.start))) {
+					let after = below(callerEnd, path);
+					const within = items.find((item) => after > item.start && after < item.end);
+					if (within) after = above(within.start, path);
+					if (after < fn.start && pathAt(after).length > 0) macroAnchor = after;
+				}
+				if (macroAnchor !== -1) {
+					anchor = Math.min(anchor, macroAnchor);
+					usedAt = Math.min(usedAt, macroAnchor);
+				}
+			}
 		}
 		if (anchor === Infinity) continue;
 		// The sketch's own declaration does instead, if the compiler sees it before the use
@@ -287,8 +309,16 @@ export function prepareArduinoSketch(sketch: string): string {
 		);
 		if (declared) continue;
 		// Where the IDE puts it, above the first function, unless that is outside a block the use shares.
-		const at = Math.max(from, pathAt(anchor).length > 0 ? anchor : Math.min(first, anchor));
-		const placed = prototypesAt(plan, at);
+		let at = Math.max(from, pathAt(anchor).length > 0 ? anchor : Math.min(first, anchor));
+		let placed = prototypesAt(plan, at);
+		// If the early spot is rejected (for instance, an `#include` sits below it), try right above the use.
+		if (placed === null) {
+			const fallback = Math.max(from, anchor);
+			if (fallback !== at) {
+				at = fallback;
+				placed = prototypesAt(plan, at);
+			}
+		}
 		if (placed === null) continue;
 		insertions.push(place({ at, order: insertions.length, fn, ...placed }));
 	}

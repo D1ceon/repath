@@ -15,7 +15,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { loadEnv } from 'vite';
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -127,19 +127,19 @@ function archive(members) {
 
 /** How long to wait for another run's publish lock before giving up (ms). */
 const LOCK_WAIT_MS = 30_000;
-/** A lock older than this is assumed left behind by a killed run (ms). */
-const LOCK_STALE_MS = 60_000;
 /** Delay between lock retries: short enough not to slow a queued run, gentle on the filesystem. */
 const LOCK_POLL_MS = 50;
 
 /**
  * Serializes publishing a version folder, updating manifest.json and pruning old
  * folders so two concurrent runs with different outputs cannot delete each other's
- * published version while manifest.json still names it.
+ * published version while manifest.json still names it. A lock a killed run left
+ * behind is never taken over: a run that only seems dead (paused, or slow) may still be
+ * publishing, so the waiting run gives up and says to remove it.
  */
 function withPublishLock(fn) {
 	const lock = join(root, '.publish.lock');
-	// Who holds it, so a run releases only its own lock and never one taken over from it as stale.
+	// Who holds it: named in the timeout message, and a run removes the lock only while it is its own.
 	const owner = join(lock, 'owner');
 	const token = `${process.pid}-${randomUUID()}`;
 	const deadline = Date.now() + LOCK_WAIT_MS;
@@ -152,22 +152,14 @@ function withPublishLock(fn) {
 		} catch (error) {
 			if (error?.code !== 'EEXIST') throw error;
 			if (Date.now() >= deadline) {
-				throw new Error(`Timed out waiting for ${lock}. Remove it if no other copy-avr run is active.`);
-			}
-			try {
-				if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) {
-					// Claimed by renaming, which only one waiting run can do. Another run may have
-					// taken the lock afresh since it was looked at: that one is put back, not removed.
-					const claimed = `${lock}.stale-${token}`;
-					renameSync(lock, claimed);
-					if (Date.now() - statSync(claimed).mtimeMs > LOCK_STALE_MS) rmSync(claimed, { recursive: true, force: true });
-					else renameSync(claimed, lock);
-					continue;
+				let holder = 'another run';
+				try {
+					const pid = readFileSync(owner, 'utf8').split('-')[0];
+					if (pid) holder = `process ${pid}`;
+				} catch {
+					// Released, or not yet named: the generic wording will do.
 				}
-			} catch (statError) {
-				// The holder released the lock between mkdirSync and statSync: retry immediately.
-				if (statError?.code === 'ENOENT') continue;
-				throw statError;
+				throw new Error(`Timed out waiting for ${lock}, held by ${holder}. Remove it if no copy-avr run is active.`);
 			}
 			Atomics.wait(wait, 0, 0, LOCK_POLL_MS);
 		}
