@@ -269,33 +269,11 @@ export function prepareArduinoSketch(sketch: string): string {
 		let anchor = use === -1 ? Infinity : above(user?.start ?? use, path);
 		let usedAt = use === -1 ? Infinity : use;
 		// A macro that calls it may be used anywhere below: as early as the first function.
-		const mentions = new RegExp(`\\b${fn.name}\\b`);
-		const caller = macros.find(
-			(m) => m.index < fn.start && mentions.test(m[2]) && (path.length === 0 || visible(pathAt(m.index), path))
-		);
-		if (caller) {
-			if (path.length === 0) {
-				anchor = Math.min(anchor, first);
-				usedAt = Math.min(usedAt, caller.index);
-			} else {
-				// Inside a block, keep the prototype inside the shared block: at the first
-				// function after the macro in the function's block, or right after the macro.
-				const callerEnd = caller.index + caller[0].length;
-				const next = definitions.find(
-					(item) => item.end > caller.index && item.start < fn.start && visible(path, pathAt(item.start))
-				);
-				let macroAnchor = next ? above(next.start, path) : -1;
-				if (macroAnchor === -1 && /\S/.test(code.slice(callerEnd, fn.start))) {
-					let after = below(callerEnd, path);
-					const within = items.find((item) => after > item.start && after < item.end);
-					if (within) after = above(within.start, path);
-					if (after < fn.start && pathAt(after).length > 0) macroAnchor = after;
-				}
-				if (macroAnchor !== -1) {
-					anchor = Math.min(anchor, macroAnchor);
-					usedAt = Math.min(usedAt, macroAnchor);
-				}
-			}
+		const caller = macros.find((m) => m.index < fn.start && new RegExp(`\\b${fn.name}\\b`).test(m[2]));
+		// In a block, where the macro is used is anybody's guess: only a direct use counts there.
+		if (caller && path.length === 0) {
+			anchor = Math.min(anchor, first);
+			usedAt = Math.min(usedAt, caller.index);
 		}
 		if (anchor === Infinity) continue;
 		// The sketch's own declaration does instead, if the compiler sees it before the use
@@ -518,7 +496,8 @@ function topLevel(code: string, sketch: string): Item[] {
 				// (`Foo::bar`, an operator, `ISR(…)`); a struct's or an initialiser's ends at its `;`.
 				const head = code.slice(start, i);
 				definition = signature(code, sketch, start, i) ?? undefined;
-				closes = /\)\s*(?:const\s*)?(?:noexcept\s*)?$/.test(head) || /^\s*(namespace|extern)\b/.test(head);
+				closes =
+					/\)\s*(?:const\s*)?(?:noexcept\s*)?$/.test(blankAttributes(head)) || /^\s*(namespace|extern)\b/.test(head);
 			}
 			depth++;
 		} else if (char === '}' && depth > 0) {
@@ -545,14 +524,15 @@ function topLevel(code: string, sketch: string): Item[] {
  */
 function signature(code: string, sketch: string, from: number, to: number): Signature | null {
 	const text = code.slice(from, to);
-	const close = text.search(/\)\s*(?:const\s*)?(?:noexcept\s*)?$/);
+	const clean = blankAttributes(text);
+	const close = clean.search(/\)\s*(?:const\s*)?(?:noexcept\s*)?$/);
 	if (close === -1) return null;
 	let open = close;
 	for (let depth = 0; open >= 0; open--) {
-		if (text[open] === ')') depth++;
-		else if (text[open] === '(' && --depth === 0) break;
+		if (clean[open] === ')') depth++;
+		else if (clean[open] === '(' && --depth === 0) break;
 	}
-	const head = /^([\w\s*&:<>,]*?)\b([A-Za-z_]\w*)\s*$/.exec(text.slice(0, Math.max(open, 0)));
+	const head = /^([\w\s*&:<>,]*?)\b([A-Za-z_]\w*)\s*$/.exec(clean.slice(0, Math.max(open, 0)));
 	if (open <= 0 || !head) return null;
 	const [, returns, name] = head;
 	if (
@@ -636,6 +616,24 @@ function firstUse(code: string, name: string, from: number, to: number): number 
 		return at;
 	}
 	return -1;
+}
+
+/** Blanks GCC `__attribute__((…))` annotations, keeping offsets intact. */
+function blankAttributes(text: string): string {
+	let out = '';
+	let i = 0;
+	for (const match of text.matchAll(/\b__attribute(?:__)?\s*\(\(/g)) {
+		if (match.index! < i) continue;
+		out += text.slice(i, match.index!);
+		let end = match.index! + match[0].length;
+		for (let depth = 2; end < text.length && depth > 0; end++) {
+			if (text[end] === '(') depth++;
+			else if (text[end] === ')') depth--;
+		}
+		out += blank(text.slice(match.index!, end));
+		i = end;
+	}
+	return i === 0 ? text : out + text.slice(i);
 }
 
 /** The definition's signature as a declaration: its own text, less comments, on one line. */
