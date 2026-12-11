@@ -1,11 +1,10 @@
-// Compiles an Arduino sketch for the Uno in the browser: GCC's C++ compiler and
-// GNU binutils built for WebAssembly, from @horang-corp/avr-gcc-wasm, served
-// from static/avr by scripts/copy-avr.mjs. The page loads none of it: this
-// worker starts on the first Compile and fetches what it needs then.
+// Compiles an Arduino sketch for the ATmega328P in the browser using
+// repath-sim/avr-toolchain-wasm, served from static/avr by scripts/copy-avr.mjs.
+// The page loads none of it: this worker starts on the first Compile and
+// fetches what it needs then.
 //
-// The GCC driver is not there (it needs a process to fork), so the steps it
-// would run are run here one by one: cc1plus for each translation unit, the
-// assembler on its output, then the linker and objcopy.
+// The tools start each other synchronously, nested in their caller, which a
+// browser allows only off the main thread: hence the worker.
 //
 // static/avr/manifest.json names the current build, whose files are under
 // static/avr/<version>/: a tab opened before a deploy finds its version gone,
@@ -15,18 +14,41 @@ import type { CompileReply, CompileRequest } from './compile';
 
 interface Manifest {
 	version: string;
-	headers: string[];
-	link: string[];
-	/** Core sources compiled only for a sketch that calls one of their functions. */
-	extras: Array<{ file: string; functions: string[] }>;
-	libraries: Record<string, { headers: string[]; sources: string[] }>;
+	libraries: string[];
 }
 
-interface EmscriptenModule {
-	FS: { mkdir(path: string): void; writeFile(path: string, data: Uint8Array | string): void; readFile(path: string): Uint8Array };
-	callMain(args: string[]): number | void;
+interface Board {
+	mcu: string;
+	fCpu: string;
+	board: string;
+	variant: string;
 }
-type Factory = (options: object) => Promise<EmscriptenModule>;
+
+interface BuildResult {
+	ok: boolean;
+	hex?: string;
+	log: string;
+	libraries: string[];
+}
+
+interface ToolchainRuntime {
+	toolchain: unknown;
+	arduino: Map<string, Uint8Array>;
+	libraries: Map<string, Uint8Array>;
+	uno: Board;
+	buildSketch: (
+		toolchain: unknown,
+		options: {
+			sketch: string;
+			arduino: Map<string, Uint8Array>;
+			libraries: Map<string, Uint8Array>;
+			board: Board;
+			cache: Map<string, Uint8Array>;
+		}
+	) => BuildResult;
+	/** core.a by board and clock, kept between sketches for this release. */
+	cache: Map<string, Uint8Array>;
+}
 
 const scope = self as unknown as {
 	postMessage(message: CompileReply): void;
@@ -35,14 +57,11 @@ const scope = self as unknown as {
 
 let base = '';
 let manifest: Promise<Manifest> | undefined;
+let runtime: Promise<ToolchainRuntime> | undefined;
 /** Whether everything the first Compile fetches has arrived, so later ones skip the 'download' stage. */
 let downloaded = false;
-/** Fetched once per worker: a version's files never change. */
-const files = new Map<string, Promise<Uint8Array>>();
-/** How many times each tool's module failed to import, for a fresh URL on the next try. */
+/** How many times each module failed to import, for a fresh URL on the next try. */
 const failedImports = new Map<string, number>();
-/** Each tool compiled once and instantiated afresh for every run, since a run leaves it spent. */
-const tools = new Map<string, Promise<{ factory: Factory; module: WebAssembly.Module }>>();
 
 /** A file of the version this worker holds is no longer there: the site was deployed since. */
 class StaleVersion extends Error {}
@@ -50,7 +69,7 @@ class StaleVersion extends Error {}
 /**
  * The response, if it is the file asked for. A host that answers a missing file
  * with its app's page (a single-page fallback) says 200 and sends HTML, which
- * would otherwise reach the compiler as a header or a tool.
+ * would otherwise reach the compiler as a tar archive or a tool.
  */
 function checked(response: Response, what: string, versioned: boolean): Response {
 	const html = (response.headers.get('content-type') ?? '').includes('text/html');
@@ -74,22 +93,24 @@ async function get(url: string, what: string, init?: RequestInit): Promise<Respo
 	}
 }
 
-/** Drops a failed entry, unless a newer one has taken its place meanwhile. */
-function evict<T>(cache: Map<string, Promise<T>>, key: string, entry: Promise<T>) {
-	entry.catch(() => cache.get(key) === entry && cache.delete(key));
+async function fetchBytes(path: string, version: string): Promise<Uint8Array> {
+	const response = await get(`${base}${version}/${path}`, path);
+	return new Uint8Array(await checked(response, path, true).arrayBuffer());
 }
 
-function fetchBytes(path: string, version: string): Promise<Uint8Array> {
+async function loadModule<T>(path: string, version: string): Promise<T> {
 	const key = `${version}/${path}`;
-	let file = files.get(key);
-	if (!file) {
-		file = get(`${base}${version}/${path}`, path).then(async (response) =>
-			new Uint8Array(await checked(response, path, true).arrayBuffer())
-		);
-		evict(files, key, file);
-		files.set(key, file);
+	const at = `${base}${version}/${path}`;
+	// A browser keeps a failed import for its URL: a retry asks for a new one.
+	const attempt = failedImports.get(key) ?? 0;
+	try {
+		return (await import(/* @vite-ignore */ attempt ? `${at}?retry=${attempt}` : at)) as T;
+	} catch {
+		failedImports.set(key, attempt + 1);
+		// An import that failed says little: ask the server what is there.
+		checked(await get(at, path, { method: 'HEAD' }), path, true);
+		throw new Error(`Could not load the compiler's ${path}. Reload the page and compile again.`);
 	}
-	return file;
 }
 
 function loadManifest(): Promise<Manifest> {
@@ -106,250 +127,90 @@ function loadManifest(): Promise<Manifest> {
 	return loading;
 }
 
-function loadTool(name: string, version: string) {
-	const key = `${version}/${name}`;
-	let tool = tools.get(key);
-	if (!tool) {
-		const at = `${base}${version}/tools/${name}`;
-		// A browser keeps a failed import for its URL: a retry asks for a new one.
-		const attempt = failedImports.get(key) ?? 0;
-		tool = Promise.all([
-			import(/* @vite-ignore */ attempt ? `${at}.mjs?retry=${attempt}` : `${at}.mjs`).then(
-				(m) => m.default as Factory,
-				async () => {
-					failedImports.set(key, attempt + 1);
-					// An import that failed says little: ask the server what is there.
-					checked(await get(`${at}.mjs`, `${name}.mjs`, { method: 'HEAD' }), `${name}.mjs`, true);
-					throw new Error(`Could not load the compiler's ${name}.mjs. Reload the page and compile again.`);
-				}
+function loadRuntime(): Promise<ToolchainRuntime> {
+	runtime ??= (async () => {
+		const { version, libraries: libraryPaths = [] } = await loadManifest();
+		const [toolchainMod, tarMod, arduinoMod] = await Promise.all([
+			loadModule<{
+				createToolchain: (options: { tools: Record<string, unknown>; install: Map<string, Uint8Array> }) => unknown;
+				PREFIX: string;
+				TOOLS: string[];
+			}>('runtime/toolchain.mjs', version),
+			loadModule<{ readTar: (bytes: Uint8Array, prefix: string) => Map<string, Uint8Array> }>('runtime/tar.mjs', version),
+			loadModule<{
+				buildSketch: ToolchainRuntime['buildSketch'];
+				ARDUINO_ROOT: string;
+				LIBRARIES_ROOT: string;
+				UNO: Board;
+			}>('runtime/arduino.mjs', version)
+		]);
+
+		const [toolEntries, installBytes, arduinoBytes, libraryEntries] = await Promise.all([
+			Promise.all(
+				toolchainMod.TOOLS.map(async (name) => {
+					const [factoryMod, module] = await Promise.all([
+						loadModule<{ default: unknown }>(`tools/${name}.mjs`, version),
+						get(`${base}${version}/tools/${name}.wasm`, `${name}.wasm`).then(async (response) => {
+							checked(response, `${name}.wasm`, true);
+							// Streaming needs the server to say application/wasm; not every host does.
+							return (response.headers.get('content-type') ?? '').startsWith('application/wasm')
+								? WebAssembly.compileStreaming(response)
+								: WebAssembly.compile(await response.arrayBuffer());
+						})
+					]);
+					return [name, { factory: factoryMod.default, module }] as const;
+				})
 			),
-			get(`${at}.wasm`, `${name}.wasm`).then(async (response) => {
-				checked(response, `${name}.wasm`, true);
-				// Streaming needs the server to say application/wasm; not every host does.
-				return (response.headers.get('content-type') ?? '').startsWith('application/wasm')
-					? WebAssembly.compileStreaming(response)
-					: WebAssembly.compile(await response.arrayBuffer());
-			})
-		]).then(([factory, module]) => ({ factory, module }));
-		evict(tools, key, tool);
-		tools.set(key, tool);
-	}
-	return tool;
+			fetchBytes('install.tar', version),
+			fetchBytes('arduino.tar', version),
+			Promise.all(
+				libraryPaths.map(
+					async (path) => [`${arduinoMod.LIBRARIES_ROOT}/${path}`, await fetchBytes(`libraries/${path}`, version)] as const
+				)
+			)
+		]);
+
+		const tools = Object.fromEntries(toolEntries);
+		const toolchain = toolchainMod.createToolchain({
+			tools,
+			install: tarMod.readTar(installBytes, toolchainMod.PREFIX)
+		});
+		const arduino = tarMod.readTar(arduinoBytes, arduinoMod.ARDUINO_ROOT);
+		const libraries = new Map<string, Uint8Array>(libraryEntries);
+		return {
+			toolchain,
+			arduino,
+			libraries,
+			uno: arduinoMod.UNO,
+			buildSketch: arduinoMod.buildSketch,
+			cache: new Map<string, Uint8Array>()
+		};
+	})();
+	const loading = runtime;
+	loading.catch(() => runtime === loading && (runtime = undefined));
+	return loading;
 }
 
-function write(fs: EmscriptenModule['FS'], path: string, data: Uint8Array | string) {
-	let at = '';
-	for (const part of path.split('/').slice(1, -1)) {
-		at += '/' + part;
-		try {
-			fs.mkdir(at);
-		} catch {
-			// Already there.
-		}
-	}
-	fs.writeFile(path, data);
-}
-
-/** Runs one tool on `inputs` and returns `output`, or throws with what it printed. */
-async function run(
-	name: string,
-	version: string,
-	args: string[],
-	inputs: Array<[string, Uint8Array | string]>,
-	output: string,
-	log: string[]
-): Promise<Uint8Array> {
-	const { factory, module } = await loadTool(name, version);
-	const printed: string[] = [];
-	// Emscripten's own loader waits for instantiateWasm's callback and has no way to hear
-	// it failed (out of memory on a phone, say): the failure ends the run from here.
-	let failed: (cause: unknown) => void = () => {};
-	const instantiation = new Promise<never>((_, reject) => (failed = reject));
-	// The tools name themselves after their argv[0], which here is a placeholder.
-	const tidy = (line: string) => line.replace(/^\.\/this\.program: /, '');
-	const tool = await Promise.race([instantiation, factory({
-		noInitialRun: true,
-		print: () => {},
-		printErr: (line: string) => line && printed.push(tidy(line)),
-		instantiateWasm(imports: WebAssembly.Imports, done: (instance: WebAssembly.Instance, module: WebAssembly.Module) => void) {
-			WebAssembly.instantiate(module, imports).then(
-				(instance) => done(instance, module),
-				(cause) => failed(new Error(`The compiler could not start (${name}): ${cause instanceof Error ? cause.message : String(cause)}`))
-			);
-			return {};
-		}
-	})]);
-	for (const [path, data] of inputs) write(tool.FS, path, data);
-	let status = 0;
-	try {
-		const result = tool.callMain(args);
-		if (typeof result === 'number') status = result;
-	} catch (cause) {
-		const code = (cause as { status?: unknown })?.status;
-		if (typeof code !== 'number') {
-			throw new Error(`The compiler stopped unexpectedly (${name}): ${cause instanceof Error ? cause.message : String(cause)}`);
-		}
-		status = code;
-	}
-	log.push(...printed);
-	if (status !== 0) throw new Error(printed.join('\n') || `${name} failed (exit ${status}).`);
-	try {
-		return tool.FS.readFile(output);
-	} catch {
-		throw new Error(printed.join('\n') || `${name} did not write ${output}.`);
-	}
-}
-
-const DEFINES = [
-	'-D__AVR_ATmega328P__',
-	'-D__AVR_DEVICE_NAME__=atmega328p',
-	'-DF_CPU=16000000L',
-	'-DARDUINO=10819',
-	'-DARDUINO_AVR_UNO',
-	'-DARDUINO_ARCH_AVR'
-];
-/** The Arduino IDE's flags for the Uno, less -flto: the core here is prebuilt without it. */
-const FLAGS = [
-	'-mmcu=avr5',
-	'-mn-flash=1',
-	'-mno-skip-bug',
-	'-Os',
-	'-std=gnu++11',
-	'-fpermissive',
-	'-Wno-error=narrowing',
-	'-fno-exceptions',
-	'-fno-threadsafe-statics',
-	'-fno-rtti',
-	'-fno-enforce-eh-specs',
-	'-ffunction-sections',
-	'-fdata-sections'
-];
-const INCLUDES = [
-	'-isystem', '/sysroot/gcc/include',
-	'-isystem', '/sysroot/avr/include',
-	'-I', '/arduino/core',
-	'-I', '/arduino/variant',
-	'-I', '/arduino/libraries/Wire/src',
-	'-I', '/arduino/libraries/Wire/src/utility',
-	'-I', '/arduino/libraries/SPI/src',
-	'-I', '/libraries/Servo/src'
-];
-
-/** C and C++ comments and literals, blanked so that a name in one does not count as a use. */
-const commentsAndLiterals = /"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\/\*[\s\S]*?\*\/|\/\/[^\n]*/g;
-
-async function compile({ source, includes }: CompileRequest, progress: (stage: 'download' | 'compile') => void) {
+async function compile({ source, fCpu }: CompileRequest, progress: (stage: 'download' | 'compile') => void) {
 	const fresh = !downloaded;
 	if (fresh) progress('download');
-	const { version, headers, link, extras, libraries } = await loadManifest();
-
-	// A header named only through a macro (`#define LCD <LiquidCrystal_I2C.h>` then `#include LCD`)
-	// is in no `#include` line. Only a `#define` line that spells the header in brackets or quotes
-	// counts, its backslash-continued lines joined first: a name in a comment or another file's name
-	// (`MyServo.h`) does not. A string on such a line that happens to spell one does, at the cost of
-	// compiling a library the link then leaves out.
-	const defines = source
-		.replace(/\r\n?/g, '\n')
-		.replace(/\\[^\S\n]*\n/g, '')
-		.replace(commentsAndLiterals, (token) => (token.startsWith('/') ? ' ' : token))
-		.split('\n')
-		.filter((line) => /^\s*#\s*define\b/.test(line))
-		.join('\n');
-	const named = (header: string) => defines.includes(`<${header}>`) || defines.includes(`"${header}"`);
-	const used = Object.entries(libraries).filter(([, library]) =>
-		library.headers.some((header) => includes.includes(header) || named(header))
-	);
-	const sources = used.flatMap(([name, library]) => library.sources.map((file) => `libraries/${name}/${file}`));
-	// Everything in parallel; the first time this is the whole download.
-	const [headerFiles, linkFiles, libraryFiles] = await Promise.all([
-		Promise.all(headers.map(async (path) => [path, await fetchBytes('fs' + path, version)] as [string, Uint8Array])),
-		Promise.all(
-			[...link, 'avr5.xn'].map(async (file) => [file, await fetchBytes(`link/${file}`, version)] as [string, Uint8Array])
-		),
-		Promise.all(sources.map(async (path) => [`/${path}`, await fetchBytes(`fs/${path}`, version)] as [string, Uint8Array])),
-		...['cc1plus', 'avr-as', 'avr-ld', 'avr-objcopy'].map((tool) => loadTool(tool, version))
-	]);
-	const units: Array<[string, Uint8Array | string]> = [['/build/sketch.cpp', source], ...libraryFiles];
-	// The core's extra pieces, for a sketch (or library) whose code names one of their functions.
-	const text = units
-		.map(([, data]) => (typeof data === 'string' ? data : new TextDecoder().decode(data)))
-		.join('\n')
-		.replace(commentsAndLiterals, ' ');
-	const extraFiles = await Promise.all(
-		extras
-			.filter(({ functions }) => functions.some((name) => new RegExp(`(?<!(?:\\.|->|\\w\\s*::)\\s*)\\b${name}\\b`).test(text)))
-			.map(async ({ file }) => [`/core/${file}`, await fetchBytes(`fs/core/${file}`, version)] as [string, Uint8Array])
-	);
-	units.push(...extraFiles);
+	const loaded = await loadRuntime();
 	downloaded = true;
 	if (fresh) progress('compile');
-	const libraryIncludes = Object.keys(libraries).flatMap((name) => ['-I', `/libraries/${name}`]);
 
-	const log: string[] = [];
-	const objects: Array<[string, Uint8Array]> = [];
-	for (const [i, [path, text]] of units.entries()) {
-		const assembly = await run(
-			'cc1plus',
-			version,
-			['-quiet', '-imultilib', 'avr5', ...DEFINES, ...INCLUDES, ...libraryIncludes, path, ...FLAGS, '-dumpbase', path.split('/').pop()!, '-o', '/out.s'],
-			[...headerFiles, [path, text]],
-			'/out.s',
-			log
-		);
-		objects.push([
-			`/build/${i}.o`,
-			await run('avr-as', version, ['-mmcu=atmega328p', '-o', '/out.o', '/in.s'], [['/in.s', assembly]], '/out.o', log)
-		]);
-	}
-
-	const elf = await run(
-		'avr-ld',
-		version,
-		[
-			'-m', 'avr5',
-			// ld's own default puts .data at 0x60, which on the ATmega328P is I/O; SRAM starts at 0x100.
-			'-Tdata=0x800100',
-			// The ATmega328P's own memories, which the generic avr5 script does not know: 2 KB of
-			// SRAM from 0x100 and 32 KB of flash. Without them a sketch too big for either links,
-			// and fails only when it runs.
-			'--defsym=__DATA_REGION_ORIGIN__=0x800100',
-			'--defsym=__DATA_REGION_LENGTH__=0x800',
-			'--defsym=__TEXT_REGION_LENGTH__=0x8000',
-			'--gc-sections',
-			'-o', '/out.elf',
-			'/link/crtatmega328p.o',
-			...objects.map(([path]) => path),
-			'-L/link',
-			// One group, searched until nothing new is needed: the core calls libc (malloc, for
-			// String), and libc and libm call libgcc and each other.
-			'--start-group', '/link/libarduino.a', '-lm', '-lc', '-lgcc', '--end-group'
-		],
-		[
-			...objects,
-			...linkFiles.filter(([file]) => file !== 'avr5.xn').map(([file, data]) => [`/link/${file}`, data] as [string, Uint8Array]),
-			['/ldscripts/avr5.xn', linkFiles.find(([file]) => file === 'avr5.xn')![1]]
-		],
-		'/out.elf',
-		log
-	).catch((cause: Error) => {
-		throw new Error(tooBig(cause.message) ?? cause.message);
+	const board: Board = { ...loaded.uno, fCpu: `${fCpu}L` };
+	const result = loaded.buildSketch(loaded.toolchain, {
+		sketch: source,
+		arduino: loaded.arduino,
+		libraries: loaded.libraries,
+		board,
+		cache: loaded.cache
 	});
-	const hex = await run(
-		'avr-objcopy',
-		version,
-		['-O', 'ihex', ...NOT_FLASH.flatMap((section) => ['-R', section]), '/out.elf', '/out.hex'],
-		[['/out.elf', elf]],
-		'/out.hex',
-		log
-	);
-	return { hex: new TextDecoder().decode(hex), diagnostics: log.join('\n') };
+	if (!result.ok || !result.hex) {
+		throw new Error(tooBig(result.log) ?? (result.log.trim() || 'Compiling failed.'));
+	}
+	return { hex: result.hex, diagnostics: result.log };
 }
-
-/**
- * Sections that are not flash: EEPROM contents, fuses, lock bits and the signature
- * (avr/fuse.h, avr/signature.h), which a programmer writes apart from the program.
- */
-const NOT_FLASH = ['.eeprom', '.fuse', '.lock', '.signature', '.user_signatures'];
 
 /** The linker's complaint about a sketch too big for the chip, said the way the Arduino IDE says it. */
 function tooBig(message: string): string | undefined {
@@ -373,9 +234,8 @@ function tooBig(message: string): string | undefined {
 /** Forgets the version held, so the next Compile reads the manifest and fetches afresh. */
 function forget() {
 	manifest = undefined;
+	runtime = undefined;
 	downloaded = false;
-	files.clear();
-	tools.clear();
 }
 
 scope.onmessage = async ({ data }) => {

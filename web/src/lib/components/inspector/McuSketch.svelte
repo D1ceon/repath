@@ -19,11 +19,10 @@ void loop() {
 
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { compilerLoaded, compilerSupported, compileSketch } from '$lib/arduino/compile';
+	import { compilerLoaded, compilerSupported, compileSketch, TOOLCHAIN_RELEASE_URL } from '$lib/arduino/compile';
 	import { Button, TextArea } from '$lib/ui';
 	import { DEFAULT_CLOCK, FLASH_BYTES } from '$lib/schematic/chips-mcu';
 	import { readFirmware } from '$lib/schematic/firmware';
-	import { formatWithUnit } from '$lib/units';
 	import type { Instance } from '$lib/schematic/model';
 	import { app } from '$lib/state.svelte';
 	import { hint, problem, sectionTitle } from './styles';
@@ -36,10 +35,7 @@ void loop() {
 	// the chip already has a program, though (an example's, or a loaded .hex): Blink would
 	// pass for that program's source, and compiling it would replace the program.
 	const sketch = $derived(draft ?? (saved || (firmware.trim() ? '' : blink)));
-	// The prebuilt Arduino core is built for 16 MHz: at another clock delay() and millis()
-	// would run fast or slow, so Compile is offered only at the Uno's own clock.
 	const clock = $derived(Number(instance.params.frequency ?? DEFAULT_CLOCK));
-	const clockFits = $derived(clock === DEFAULT_CLOCK);
 
 	let available = $state<boolean | null>(null);
 	let compiling = $state(false);
@@ -169,8 +165,9 @@ void loop() {
 	}
 
 	async function compile() {
-		if (!available || compiling || app.locked || !clockFits || !sketch.trim()) return;
+		if (!available || compiling || app.locked || !sketch.trim()) return;
 		const source = sketch;
+		const targetClock = clock;
 		if (!saveSketch(false)) return;
 
 		const target = instance;
@@ -192,14 +189,15 @@ void loop() {
 				(stage) => {
 					if (!controller.signal.aborted) downloading = stage === 'download';
 				},
-				controller.signal
+				controller.signal,
+				targetClock
 			);
 			if (!stillSelected()) return;
 			const { bytes, problem: invalid } = readFirmware(body.hex, FLASH_BYTES);
 			if (invalid || !bytes) throw new Error(invalid || 'The compiled program is empty.');
 			if (target.params.firmware !== before) throw new Error('The program changed while compiling. Compile again.');
-			if (Number(target.params.frequency ?? DEFAULT_CLOCK) !== DEFAULT_CLOCK) {
-				throw new Error('The clock changed while compiling: Compile builds for 16 MHz only.');
+			if (Number(target.params.frequency ?? DEFAULT_CLOCK) !== targetClock) {
+				throw new Error('The clock changed while compiling. Compile again.');
 			}
 
 			const refusal = app.setParam(id, 'firmware', body.hex);
@@ -228,7 +226,18 @@ void loop() {
 </script>
 
 <section class="flex flex-col gap-1.5">
-	<h3 class={sectionTitle}>Sketch</h3>
+	<div class="flex items-baseline justify-between gap-2">
+		<h3 class={sectionTitle}>Sketch</h3>
+		<a
+			href={TOOLCHAIN_RELEASE_URL}
+			target="_blank"
+			rel="noopener noreferrer"
+			class="text-3xs text-muted underline-offset-2 hover:text-fg hover:underline"
+			title="avr-toolchain-wasm v1.0.0 release and source code"
+		>
+			Compiler source
+		</a>
+	</div>
 	<div class="flex flex-col">
 		<!-- 10 lines is the least that shows Blink without scrolling; 40 keeps a long sketch from
 			pushing the Program section off the screen. -->
@@ -273,17 +282,12 @@ void loop() {
 		</div>
 	</div>
 	<div class="flex gap-1.5">
-		<Button size="sm" onclick={compile} disabled={!available || compiling || app.locked || !clockFits || !sketch.trim()}>
+		<Button size="sm" onclick={compile} disabled={!available || compiling || app.locked || !sketch.trim()}>
 			{downloading ? 'Downloading the compiler…' : compiling ? 'Compiling…' : 'Compile'}
 		</Button>
 	</div>
 	{#if app.locked}
 		<p class={hint}>Stop the run to compile.</p>
-	{:else if !clockFits}
-		<p class={hint}>
-			Compile builds for an Uno's 16 MHz clock. Set Clock to 16 MHz to compile here, or load a
-			.hex built for {formatWithUnit(clock, 'Hz', 3)}.
-		</p>
 	{/if}
 	{#if !saved && draft === null && firmware.trim()}
 		<p class={hint}>
@@ -295,7 +299,7 @@ void loop() {
 			This browser cannot run the compiler. Compile in the Arduino IDE and load the .hex below.
 		</p>
 	{:else if available && !loaded && !compiling}
-		<p class={hint}>The first Compile downloads the compiler, about 7 MB, into this tab.</p>
+		<p class={hint}>The first Compile downloads the compiler, about 14 MB, into this tab.</p>
 	{/if}
 	{#if lastCompiled !== undefined && sameHex(firmware) !== sameHex(lastCompiled.firmware)}
 		<p class={hint}>The program is no longer the one compiled from this sketch.</p>

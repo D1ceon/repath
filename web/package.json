@@ -22,7 +22,6 @@
 	"devDependencies": {
 		"@fontsource-variable/geist": "^5.3.0",
 		"@fontsource-variable/geist-mono": "^5.3.0",
-		"@horang-corp/avr-gcc-wasm": "0.2.0",
 		"@human-kit/ui": "^1.5.3",
 		"@lucide/svelte": "^1.47.0",
 		"@playwright/test": "^1.62.1",

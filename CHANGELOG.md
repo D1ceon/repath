@@ -17,10 +17,10 @@ early entries point at those instead.
 inspector.** A new chip's Sketch box starts with Blink. Compile builds it in
 your browser and loads the program onto the chip, so there is no Arduino IDE
 and no .hex file to carry across. The sketch is saved with the circuit. Wire,
-SPI, Servo, EEPROM and LiquidCrystal_I2C can be included, so the servo, the LED
-matrix and the 16×2 LCD can be driven from a sketch. The first Compile
-downloads the compiler, about 7 MB; after that a sketch builds in under a
-second. Compiling builds for a 16 MHz Uno; at another clock, load a .hex.
+SPI, Servo, EEPROM, SoftwareSerial and LiquidCrystal_I2C can be included, so
+the servo, the LED matrix and the 16×2 LCD can be driven from a sketch. The
+first Compile downloads the compiler, about 14 MB, and builds the Arduino core
+for the chip's clock; after that a sketch builds in under a second.
 
 Each Arduino Uno example carries the sketch it runs, so Compile on an example
 builds that example's own program. Set `VITE_COMPILER_URL`

@@ -1,23 +1,26 @@
 // Puts what the in-browser Arduino compiler fetches under static/avr/, from the
-// pinned @horang-corp/avr-gcc-wasm package and the libraries in arduino/libraries.
-// Run before dev and build; the output is not committed.
+// pinned repath-sim/avr-toolchain-wasm release and any extra libraries in
+// arduino/libraries. Run before dev, build and test; the output is not committed.
 //
 // The files go in static/avr/<version>/, named by a hash of their bytes, and
 // static/avr/manifest.json names that version: a page opened before a deploy
 // then finds its version missing, instead of mixing its files with the new ones.
-//
-// Only what an ATmega328P build reads is copied: avr-libc's headers for the
-// 300 other chips, and the package's own sensor libraries, are left out. The
-// core and library objects are packed into one archive with a symbol index, so
-// the linker takes only the members a sketch uses, as the Arduino IDE does:
-// Blink does not carry Serial's interrupts, and a sketch can define an
-// interrupt a library it does not use would also define.
 
 import { createHash, randomUUID } from 'node:crypto';
-import { loadEnv } from 'vite';
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+	cpSync,
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	readdirSync,
+	renameSync,
+	rmSync,
+	writeFileSync
+} from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
+import { loadEnv } from 'vite';
 
 const web = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -33,7 +36,15 @@ if (compilerUrl.trim()) {
 	console.log('VITE_COMPILER_URL is set: not copying the compiler into the site.');
 	process.exit(0);
 }
-const pkg = join(web, 'node_modules', '@horang-corp', 'avr-gcc-wasm');
+
+const RELEASE_VERSION = '1.0.0';
+const RELEASE_TAG = `v${RELEASE_VERSION}`;
+const ARCHIVE_NAME = `avr-toolchain-wasm-${RELEASE_VERSION}.tar.gz`;
+const RELEASE_URL = `https://github.com/repath-sim/avr-toolchain-wasm/releases/download/${RELEASE_TAG}/${ARCHIVE_NAME}`;
+const ARCHIVE_SHA256 = '849496c2e1f8542cf79d0981dc31bb50e7896b1fc1c7944cf5a0b4a799ed3f9c';
+
+const cacheDir = join(web, 'node_modules', '.cache', 'avr-toolchain-wasm');
+const cachedArchive = join(cacheDir, ARCHIVE_NAME);
 const root = join(web, 'static', 'avr');
 /**
  * Where the files are gathered before their version is known: one folder per run,
@@ -41,88 +52,63 @@ const root = join(web, 'static', 'avr');
  */
 const out = join(root, `.staging-${process.pid}`);
 
-const TOOLS = ['cc1plus', 'avr-as', 'avr-ld', 'avr-objcopy'];
-/** The package's prebuilt objects that a plain Uno sketch can use. */
-const OBJECTS = /^\/objects\/(core_.*|lib_(Wire|twi|SPI|Servo))\.o$/;
-/**
- * Pieces of the Arduino core the package does not prebuild, written for repath in
- * arduino/core, with the functions that bring each in: compiled only for a sketch
- * that calls one, as the IDE's archive would link it only then.
- */
-const CORE_EXTRAS = { 'WInterrupts.cpp': ['attachInterrupt', 'detachInterrupt'] };
-/**
- * Headers left out: other chips' register files, the package's sensor libraries,
- * and Servo's timer tables for boards other than AVR ones.
- */
-const SKIP_HEADER = (path) =>
-	/^\/libraries\/(?!Servo\/)/.test(path) ||
-	(/^\/libraries\/Servo\/src\/[^/]+\//.test(path) && !path.startsWith('/libraries/Servo/src/avr/')) ||
-	(/^\/sysroot\/avr\/include\/avr\/io[^/]*\.h$/.test(path) && !/\/(io|iom328p)\.h$/.test(path));
+const sha256 = (data) => createHash('sha256').update(data).digest('hex');
 
-/** Global and weak symbols an ELF32 relocatable object defines. */
-function definedSymbols(elf) {
-	const view = new DataView(elf.buffer, elf.byteOffset, elf.byteLength);
-	const shoff = view.getUint32(32, true);
-	const shentsize = view.getUint16(46, true);
-	const shnum = view.getUint16(48, true);
-	const section = (i) => {
-		const at = shoff + i * shentsize;
-		return {
-			type: view.getUint32(at + 4, true),
-			offset: view.getUint32(at + 16, true),
-			size: view.getUint32(at + 20, true),
-			link: view.getUint32(at + 24, true)
-		};
-	};
-	const names = [];
-	for (let i = 0; i < shnum; i++) {
-		const symtab = section(i);
-		if (symtab.type !== 2) continue; // SHT_SYMTAB
-		const strtab = section(symtab.link);
-		for (let at = symtab.offset + 16; at < symtab.offset + symtab.size; at += 16) {
-			const bind = view.getUint8(at + 12) >> 4;
-			const shndx = view.getUint16(at + 14, true);
-			if ((bind !== 1 && bind !== 2) || shndx === 0) continue; // GLOBAL or WEAK, and defined
-			let end = strtab.offset + view.getUint32(at, true);
-			const start = end;
-			const limit = Math.min(elf.length, strtab.offset + strtab.size);
-			while (end < limit && elf[end] !== 0) end++;
-			if (end === limit) throw new Error('A symbol name runs past its string table: is the object file damaged?');
-			names.push(Buffer.from(elf.subarray(start, end)).toString('latin1'));
-		}
+/** Downloads the pinned release archive if not already cached, checking its SHA-256. */
+async function loadArchive() {
+	if (existsSync(cachedArchive)) {
+		const data = readFileSync(cachedArchive);
+		if (sha256(data) === ARCHIVE_SHA256) return data;
+		rmSync(cachedArchive, { force: true });
 	}
-	return names;
+	console.log(`Downloading ${ARCHIVE_NAME} from ${RELEASE_URL}...`);
+	const response = await fetch(RELEASE_URL);
+	if (!response.ok) {
+		throw new Error(`Could not download ${RELEASE_URL}: HTTP ${response.status} ${response.statusText}`);
+	}
+	const data = Buffer.from(await response.arrayBuffer());
+	const actual = sha256(data);
+	if (actual !== ARCHIVE_SHA256) {
+		throw new Error(`SHA-256 mismatch for ${ARCHIVE_NAME}: expected ${ARCHIVE_SHA256}, got ${actual}`);
+	}
+	mkdirSync(cacheDir, { recursive: true });
+	const tmp = join(cacheDir, `.${ARCHIVE_NAME}.${process.pid}`);
+	writeFileSync(tmp, data);
+	renameSync(tmp, cachedArchive);
+	return data;
 }
 
-/** A GNU ar archive of `members`, with the symbol index ld needs. */
-function archive(members) {
-	const header = (name, size) =>
-		Buffer.from(
-			name.padEnd(16) + '0'.padEnd(12) + '0'.padEnd(6) + '0'.padEnd(6) + '644'.padEnd(8) +
-				String(size).padEnd(10) + '`\n',
-			'latin1'
-		);
-	const pad = (b) => (b.length % 2 ? Buffer.concat([b, Buffer.from('\n')]) : b);
-	const symbols = members.map((m) => definedSymbols(m.data));
-	const names = Buffer.from(symbols.flat().map((s) => s + '\0').join(''), 'latin1');
-	const count = symbols.flat().length;
-	const indexSize = 4 + 4 * count + names.length;
-	let offset = 8 + 60 + indexSize + (indexSize % 2);
-	const offsets = members.map((m) => {
-		const at = offset;
-		offset += 60 + m.data.length + (m.data.length % 2);
-		return at;
-	});
-	const index = Buffer.alloc(4 + 4 * count);
-	index.writeUInt32BE(count, 0);
-	let slot = 0;
-	symbols.forEach((list, i) => list.forEach(() => index.writeUInt32BE(offsets[i], 4 + 4 * slot++)));
-	return Buffer.concat([
-		Buffer.from('!<arch>\n'),
-		header('/', indexSize),
-		pad(Buffer.concat([index, names])),
-		...members.flatMap((m, i) => [header(`m${i}.o/`, m.data.length), pad(Buffer.from(m.data))])
-	]);
+/** Extracts regular files from a POSIX ustar buffer into `dest`, stripping the leading folder. */
+function extractTar(tar, dest) {
+	const prefix = `avr-toolchain-wasm-${RELEASE_VERSION}/`;
+	const text = (start, length) =>
+		tar
+			.subarray(start, start + length)
+			.toString('utf8')
+			.replace(/\0.*$/, '');
+	let count = 0;
+	for (let at = 0; at + 512 <= tar.length; ) {
+		const header = tar.subarray(at, at + 512);
+		if (header.every((b) => b === 0)) break;
+		const name = text(at, 100);
+		const dirPrefix = text(at + 345, 155);
+		const full = dirPrefix ? `${dirPrefix}/${name}` : name;
+		const size = parseInt(text(at + 124, 12).trim() || '0', 8);
+		const type = tar[at + 156];
+		const dataStart = at + 512;
+		at = dataStart + Math.ceil(size / 512) * 512;
+		if (type !== 0 && type !== 48) continue; // Regular file only ('\0' or '0').
+		if (!full.startsWith(prefix)) continue;
+		const rel = full.slice(prefix.length);
+		if (!rel || rel.startsWith('/') || rel.split('/').includes('..')) {
+			throw new Error(`Refusing to extract unexpected path from archive: ${full}`);
+		}
+		const target = join(dest, ...rel.split('/'));
+		mkdirSync(dirname(target), { recursive: true });
+		writeFileSync(target, tar.subarray(dataStart, dataStart + size));
+		count++;
+	}
+	return count;
 }
 
 /** How long to wait for another run's publish lock before giving up (ms). */
@@ -177,74 +163,37 @@ function withPublishLock(fn) {
 	}
 }
 
-function main() {
-	if (!existsSync(pkg)) throw new Error('@horang-corp/avr-gcc-wasm is not installed: run npm install in web/.');
-	const version = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8')).version;
-	const manifest = JSON.parse(readFileSync(join(pkg, 'assets', 'manifest.json'), 'utf8'));
-
+async function main() {
+	const archive = await loadArchive();
 	rmSync(out, { recursive: true, force: true });
-	mkdirSync(join(out, 'tools'), { recursive: true });
-	for (const tool of TOOLS) {
-		for (const ext of ['.mjs', '.wasm']) cpSync(join(pkg, 'tools', tool + ext), join(out, 'tools', tool + ext));
-	}
+	mkdirSync(out, { recursive: true });
+	const extracted = extractTar(gunzipSync(archive), out);
 
-	const headers = manifest.headerFiles.filter((path) => !SKIP_HEADER(path));
-	for (const path of headers) cpSync(join(pkg, 'assets', 'fs', path), join(out, 'fs', path));
-
-	const objects = [...new Set(['/objects/core_abi.o', ...manifest.objectGroups.base])].filter(
-		(path) => path === '/objects/core_abi.o' || OBJECTS.test(path)
-	);
-	mkdirSync(join(out, 'link'), { recursive: true });
-	writeFileSync(
-		join(out, 'link', 'libarduino.a'),
-		archive(objects.map((path) => ({ data: readFileSync(join(pkg, 'assets', path)) })))
-	);
-	for (const path of [...manifest.libs, '/ldscripts/avr5.xn']) {
-		cpSync(join(pkg, 'assets', path), join(out, 'link', path.split('/').pop()));
-	}
-
-	// Libraries compiled from source in the browser, each in its own folder.
-	const libraries = {};
+	// Extra libraries compiled from source in the browser, each under libraries/<name>/.
+	const libraries = [];
+	const libraryNames = [];
 	const sources = join(web, 'arduino', 'libraries');
-	for (const name of readdirSync(sources).sort()) {
-		const files = readdirSync(join(sources, name))
-			.filter((f) => /\.(h|cpp|c)$/.test(f))
-			.sort();
-		for (const f of files) cpSync(join(sources, name, f), join(out, 'fs', 'libraries', name, f));
-		libraries[name] = {
-			headers: files.filter((f) => f.endsWith('.h')),
-			sources: files.filter((f) => !f.endsWith('.h'))
-		};
-		headers.push(...libraries[name].headers.map((f) => `/libraries/${name}/${f}`));
+	if (existsSync(sources)) {
+		for (const name of readdirSync(sources).sort()) {
+			const dir = join(sources, name);
+			const files = readdirSync(dir)
+				.filter((f) => /\.(h|cpp|c)$/.test(f))
+				.sort();
+			if (files.length === 0) continue;
+			libraryNames.push(name);
+			for (const f of files) {
+				cpSync(join(dir, f), join(out, 'libraries', name, f));
+				libraries.push(`${name}/${f}`);
+			}
+		}
 	}
-
-	const extras = Object.entries(CORE_EXTRAS).map(([file, functions]) => {
-		cpSync(join(web, 'arduino', 'core', file), join(out, 'fs', 'core', file));
-		return { file, functions };
-	});
 
 	const listing = {
-		package: `@horang-corp/avr-gcc-wasm@${version}`,
-		headers,
-		extras,
-		link: ['libarduino.a', ...manifest.libs.map((p) => p.split('/').pop())],
-		prebuilt: ['Wire', 'SPI', 'Servo'],
+		release: `repath-sim/avr-toolchain-wasm@${RELEASE_TAG}`,
 		libraries
 	};
-	// The compilers are GPL and the core objects LGPL: their notice goes with them.
-	writeFileSync(
-		join(out, 'NOTICE.md'),
-		`These files are served unchanged from ${listing.package}\n` +
-			`(https://github.com/horang-corp/avr-gcc-wasm), apart from libarduino.a, which packs\n` +
-			`its prebuilt Arduino core, Wire, SPI and Servo objects into one archive.\n\n` +
-			`tools/cc1plus.wasm is GCC 7.3.0 (https://gcc.gnu.org) and tools/avr-as, avr-ld and\n` +
-			`avr-objcopy are GNU binutils (https://www.gnu.org/software/binutils/), both GPLv3,\n` +
-			`built for WebAssembly by that package. Its repository does not publish the build\n` +
-			`scripts or patches it used for them.\n\n` +
-			readFileSync(join(pkg, 'THIRD_PARTY_NOTICES.md'), 'utf8')
-	);
 
-	// The bytes of everything served, so an edited library or a new package version
+	// The bytes of everything served, so an edited library or a new release
 	// reaches browsers that cached the old files under the same names.
 	const hash = createHash('sha256').update(JSON.stringify(listing));
 	const walk = (dir) =>
@@ -258,6 +207,7 @@ function main() {
 			});
 	walk(out);
 	listing.version = hash.digest('hex').slice(0, 12);
+
 	withPublishLock(() => {
 		// Publish: the version's folder first, then the manifest that names it, replaced in one step.
 		// Another run that made the same files has published them already.
@@ -274,10 +224,18 @@ function main() {
 		renameSync(join(root, `.manifest-${process.pid}.json`), join(root, 'manifest.json'));
 		// Older versions go: a page still on one finds it missing and starts again on this one.
 		for (const entry of readdirSync(root)) {
-			if (/^[0-9a-f]{12}$/.test(entry) && entry !== listing.version) rmSync(join(root, entry), { recursive: true, force: true });
+			if (/^[0-9a-f]{12}$/.test(entry) && entry !== listing.version) {
+				rmSync(join(root, entry), { recursive: true, force: true });
+			}
 		}
 	});
-	console.log(`static/avr: ${headers.length} headers, ${objects.length} objects archived, ${Object.keys(libraries).join(', ')}`);
+	console.log(
+		`static/avr: ${listing.release} (${extracted} files)${libraryNames.length ? `, libraries: ${libraryNames.join(', ')}` : ''}`
+	);
 }
 
-main();
+main().catch((error) => {
+	rmSync(out, { recursive: true, force: true });
+	console.error(error);
+	process.exit(1);
+});

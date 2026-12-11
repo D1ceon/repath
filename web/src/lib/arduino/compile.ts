@@ -9,8 +9,8 @@ export interface CompileRequest {
 	base: string;
 	/** The sketch as C++, from `prepareArduinoSketch`. */
 	source: string;
-	/** The headers it includes, to know which source libraries to build with it. */
-	includes: string[];
+	/** The chip's clock frequency in Hz, passed as F_CPU. */
+	fCpu: number;
 }
 
 export type CompileReply =
@@ -18,8 +18,11 @@ export type CompileReply =
 	| { id: number; ok: true; hex: string; diagnostics: string }
 	| { id: number; ok: false; error: string };
 
+/** The pinned toolchain release (and its corresponding source). */
+export const TOOLCHAIN_RELEASE_URL = 'https://github.com/repath-sim/avr-toolchain-wasm/releases/tag/v1.0.0';
+
 /** The libraries a sketch can include, for the message when it names another. */
-export const LIBRARIES = ['EEPROM', 'LiquidCrystal_I2C', 'SPI', 'Servo', 'Wire'];
+export const LIBRARIES = ['EEPROM', 'LiquidCrystal_I2C', 'SPI', 'Servo', 'SoftwareSerial', 'Wire'];
 
 /**
  * Where the compiler's files are served: the site's own static/avr (made by
@@ -40,7 +43,7 @@ const COMPILER_URL = () => {
 
 /** A sketch that takes longer than this to build has the compiler stuck, not working. */
 const COMPILE_TIMEOUT = 120_000;
-/** The first Compile's download, about 7 MB: ten minutes is 12 KB/s. */
+/** The first Compile's download, about 14 MB: ten minutes is 24 KB/s. */
 const DOWNLOAD_TIMEOUT = 600_000;
 
 let worker: Worker | undefined;
@@ -75,19 +78,21 @@ function stop() {
 }
 
 /**
- * Compiles `sketch` for the Uno and resolves with its Intel HEX, or rejects with
- * the compiler's messages. `onStage` hears 'download' when this Compile is the
- * one fetching the compiler, and 'compile' once it is building. A job still
- * waiting its turn when `signal` aborts is dropped, so a Compile left behind by
- * selecting another chip does not hold up the next one.
+ * Compiles `sketch` for an ATmega328P at `fCpu` Hz and resolves with its Intel
+ * HEX, or rejects with the compiler's messages. `onStage` hears 'download' when
+ * this Compile is the one fetching the compiler, and 'compile' once it is
+ * building. A job still waiting its turn when `signal` aborts is dropped, so a
+ * Compile left behind by selecting another chip does not hold up the next one.
  */
 export function compileSketch(
 	sketch: string,
 	onStage?: (stage: 'download' | 'compile') => void,
-	signal?: AbortSignal
+	signal?: AbortSignal,
+	fCpu = 16_000_000
 ): Promise<{ hex: string; diagnostics: string }> {
 	const includes = sketchIncludes(sketch);
 	const source = prepareArduinoSketch(sketch);
+	const clock = Number.isFinite(fCpu) && fCpu > 0 ? Math.round(fCpu) : 16_000_000;
 	const job = queue.then(
 		() =>
 			new Promise<{ hex: string; diagnostics: string }>((resolve, reject) => {
@@ -141,21 +146,15 @@ export function compileSketch(
 				};
 				current.addEventListener('message', listen);
 				current.addEventListener('error', fail);
-				current.postMessage({ id, base: COMPILER_URL(), source, includes } satisfies CompileRequest);
+				current.postMessage({ id, base: COMPILER_URL(), source, fCpu: clock } satisfies CompileRequest);
 			})
 	);
 	queue = job.catch(() => {});
 	return job;
 }
 
-/** The compiler's messages, with a missing library or function said plainly first. */
+/** The compiler's messages, with a missing library said plainly first. */
 function explain(error: string, includes: string[]): string {
-	if (/undefined reference to `eeprom_/.test(error)) {
-		return (
-			"avr-libc's eeprom_* functions are not available here. Use the EEPROM library instead: " +
-			`#include <EEPROM.h>, then EEPROM.read, EEPROM.write, EEPROM.get and EEPROM.put.\n\n${error}`
-		);
-	}
 	const missing = error.match(/fatal error: ([^:\n]+): No such file or directory/)?.[1];
 	if (!missing || !includes.includes(missing)) return error;
 	return (
