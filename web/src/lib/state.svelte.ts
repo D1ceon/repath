@@ -77,6 +77,7 @@ import {
 	interior,
 	joinedByBoxing,
 	landedPins,
+	type LandedPin,
 	splitByBoxing,
 	outgrownPins,
 	planBlock,
@@ -1606,7 +1607,7 @@ class AppState {
 			this.schematic = adopt(JSON.parse(was.document) as Schematic);
 			this.selection = this.stillPresent(was.selection);
 			this.withdrawCheckpoint(was);
-			this.notice = `Not placed: ${landed[0]} would be on the same net as ${landed[1]}. ${CLEAR_OUTSIDE}`;
+			this.notice = `Not placed: ${landed.pin} would be on the same net as ${landed.on}. ${CLEAR_OUTSIDE}`;
 			return null;
 		}
 		// Written down once placed: a replay stops at a step that is refused.
@@ -3272,7 +3273,7 @@ class AppState {
 	 * it, the copies' wires re-attached first. Only the innermost block: a
 	 * port added further out is asked about when that block is left.
 	 */
-	private newPinLandings(): Array<[string, string]> {
+	private newPinLandings(): LandedPin[] {
 		const frame = this.outside.at(-1);
 		if (!frame) return [];
 		const had = new Set(blockPorts(frame.editing).map((port) => port.instance));
@@ -3285,14 +3286,14 @@ class AppState {
 		return withKinds(definitions, () => landedPins(level.schematic, added));
 	}
 
-	/** The pins already landed on something, by name: what an edit is not to blame for. */
+	/** The pins already landed on something: what an edit is not to blame for. */
 	private landedNames(): Set<string> {
-		return new Set(this.newPinLandings().map(([pin]) => pin));
+		return new Set(this.newPinLandings().map((landed) => landed.key));
 	}
 
-	/** A pin that landed on something since `before` was taken, with what it landed on; or null. */
-	private newlyLanded(before: ReadonlySet<string>): [string, string] | null {
-		return this.newPinLandings().find(([pin]) => !before.has(pin)) ?? null;
+	/** A pin that landed on something since `before` was taken; or null. */
+	private newlyLanded(before: ReadonlySet<string>): LandedPin | null {
+		return this.newPinLandings().find((landed) => !before.has(landed.key)) ?? null;
 	}
 
 	/**
@@ -3539,7 +3540,7 @@ class AppState {
 		// Leaving is never refused: what landed is said instead.
 		const landed = this.newPinLandings()[0];
 		this.ascend();
-		if (landed) this.notice = `${landed[0]} landed on ${landed[1]} and is on its net now. Check the wiring there.`;
+		if (landed) this.notice = `${landed.pin} landed on ${landed.on} and is on its net now. Check the wiring there.`;
 	}
 
 	/** Write the open level back into the one under it and go there: `leaveBlock` without the bookkeeping of a step taken. */
@@ -4146,7 +4147,7 @@ class AppState {
 		const was = this.snapshot();
 		this.checkpoint();
 		let joined: [string, string] | null = null;
-		let landed: [string, string] | null = null;
+		let landed: LandedPin | null = null;
 		for (const { dx, dy } of offsets) {
 			const copyOf = this.pasteAt(dx, dy, reached);
 			// A lone part meets what it lands on as placing it would, but a block
@@ -4164,7 +4165,7 @@ class AppState {
 		if (joined) {
 			this.notice = `Not pasted: ${joined[0]} would be on the same net as ${joined[1]}. Paste in a clear area.`;
 		} else if (landed) {
-			this.notice = `Not pasted: ${landed[0]} would be on the same net as ${landed[1]}. ${CLEAR_OUTSIDE}`;
+			this.notice = `Not pasted: ${landed.pin} would be on the same net as ${landed.on}. ${CLEAR_OUTSIDE}`;
 		}
 	}
 

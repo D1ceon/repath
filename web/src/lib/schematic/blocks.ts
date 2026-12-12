@@ -296,6 +296,14 @@ export function reattachCopies(
 	return true;
 }
 
+/** A new pin on a placed block that landed on something: which, for telling apart, and both by name. */
+export interface LandedPin {
+	/** The sheet, the copy's id and the pin: two sheets can each hold a `B1`. */
+	key: string;
+	pin: string;
+	on: string;
+}
+
 /**
  * Every new pin on a placed block that lands on something already there — a
  * wire, or another part's pin — each named with what it lands on.
@@ -311,9 +319,13 @@ export function reattachCopies(
 export function landedPins(
 	drawing: Schematic,
 	added: ReadonlyMap<string, ReadonlySet<string>>
-): Array<[string, string]> {
-	const landed: Array<[string, string]> = [];
-	for (const sheet of [drawing, ...(drawing.blocks ?? []).map((block) => interior(block, drawing))]) {
+): LandedPin[] {
+	const landed: LandedPin[] = [];
+	const sheets = [
+		{ sheet: drawing, id: '' },
+		...(drawing.blocks ?? []).map((block) => ({ sheet: interior(block, drawing), id: block.id }))
+	];
+	for (const { sheet, id } of sheets) {
 		if (!sheet.instances.some((i) => added.has(i.kind))) continue;
 		const connectivity = buildConnectivity(sheet, [], { names: false });
 		for (const placed of sheet.instances) {
@@ -328,10 +340,11 @@ export function landedPins(
 					(ref) => ref.instance.id !== placed.id || ref.pin.name !== pin.name
 				);
 				const at = pinPosition(placed, pin);
-				landed.push([
-					`${placed.name}.${pin.name}`,
-					other ? `${other.instance.name}.${other.pin.name}` : `the wire at ${at.x}, ${at.y}`
-				]);
+				landed.push({
+					key: `${id}\u0000${key}`,
+					pin: `${placed.name}.${pin.name}`,
+					on: other ? `${other.instance.name}.${other.pin.name}` : `the wire at ${at.x}, ${at.y}`
+				});
 			}
 		}
 	}
