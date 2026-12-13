@@ -9,7 +9,15 @@ import type { Instance, Point, Schematic } from './schematic/model';
 import { defaultParams, definitionOf } from './schematic/model';
 import { SEGMENTS } from './schematic/led';
 import { intelHex } from './schematic/firmware';
-import { BLINK_SKETCH, COUNT_SKETCH, KNOB_SKETCH, MATRIX_SKETCH, MELODY_SKETCH } from './example-sketches';
+import {
+	BLINK_SKETCH,
+	BUTTON_SKETCH,
+	COUNT_SKETCH,
+	KNOB_SKETCH,
+	MATRIX_SKETCH,
+	MELODY_SKETCH,
+	POT_SKETCH
+} from './example-sketches';
 import type { Analysis } from './format';
 import type { Breadboard, JumperColour, LegEnd } from './breadboard/lower';
 
@@ -2555,7 +2563,7 @@ export const EXAMPLES: Example[] = [
 						name: 'U1',
 						x: 0,
 						y: 0,
-						params: { firmware: intelHex(BLINK_PROGRAM.flatMap(([words]) => words)) }
+						params: { firmware: intelHex(BLINK_PROGRAM.flatMap(([words]) => words)), sketch: BLINK_SKETCH }
 					},
 					{ kind: 'resistor', name: 'R1', x: 0, y: 0, params: { resistance: 330, tolerance: 5 } },
 					{ kind: 'led', name: 'D1', x: 0, y: 0, params: { colour: 'red' } }
@@ -2590,7 +2598,7 @@ export const EXAMPLES: Example[] = [
 						name: 'U1',
 						x: 0,
 						y: 0,
-						params: { firmware: intelHex(BUTTON_PROGRAM.flatMap(([words]) => words)) }
+						params: { firmware: intelHex(BUTTON_PROGRAM.flatMap(([words]) => words)), sketch: BUTTON_SKETCH }
 					},
 					{ kind: 'pushbutton', name: 'S1', x: 0, y: 0 },
 					{ kind: 'resistor', name: 'R1', x: 0, y: 0, params: { resistance: 10e3, tolerance: 5 } },
@@ -2633,7 +2641,7 @@ export const EXAMPLES: Example[] = [
 						name: 'U1',
 						x: 0,
 						y: 0,
-						params: { firmware: intelHex(POT_PROGRAM.flatMap(([words]) => words)) }
+						params: { firmware: intelHex(POT_PROGRAM.flatMap(([words]) => words)), sketch: POT_SKETCH }
 					},
 					{ kind: 'potentiometer', name: 'RV1', x: 0, y: 0, params: { position: 0.3 } }
 				],

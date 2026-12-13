@@ -130,3 +130,29 @@ void loop() {
     delay(500);
   }
 }`;
+
+/** The Arduino Button sketch, with the button to 5V and its own pull-down. */
+export const BUTTON_SKETCH = `// Button: the LED on pin 13 is on while the button on pin 2 is held.
+// The button joins pin 2 to 5V, and a resistor pulls it down when released.
+
+void setup() {
+  pinMode(13, OUTPUT);
+  pinMode(2, INPUT);
+}
+
+void loop() {
+  digitalWrite(13, digitalRead(2));
+}`;
+
+/** The Arduino AnalogReadSerial sketch, with a longer pause. */
+export const POT_SKETCH = `// AnalogReadSerial: sends the potentiometer on A0, 0 to 1023, on serial
+// about ten times a second.
+
+void setup() {
+  Serial.begin(9600);
+}
+
+void loop() {
+  Serial.println(analogRead(A0));
+  delay(100);
+}`;
