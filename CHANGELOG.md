@@ -11,7 +11,7 @@ early entries point at those instead.
 
 ---
 
-## 11 December 2026 — Write and compile an Arduino sketch in the inspector
+## 13 December 2026 — Write and compile an Arduino sketch in the inspector
 
 **Select an Arduino Uno or an ATmega328P and write its sketch in the
 inspector.** A new chip's Sketch box starts with Blink. Compile builds it in
@@ -28,6 +28,98 @@ when building to load the compiler from another address than the site's own
 `/avr/`; the host must allow cross-origin reads.
 
 [#111](https://github.com/repath-sim/repath/pull/111)
+
+---
+
+## 12 December 2026 — Net labels, and supplies that join by name
+
+**Join two points with a name instead of a wire.** The palette has a net
+label. Put one on a pin, give it a name in the inspector, and every label of
+that name on the drawing is the same net, as if a wire ran between them: a
+clock, a bus line or a 5 V rail no longer has to be drawn across the page. A
+new label is named for itself (`NET1`) and joins nothing until it is renamed
+or copied. A label named GND is on ground. The net takes the label's name in
+the scope's signal list. A label that joins nothing is reported, since that
+is most often a name typed two ways.
+
+**Supply symbols of one name are one rail.** Every supply named `VCC` is one
+net held by one source, and a supply with no name is named after its voltage,
+so three 5 V symbols are one 5 V rail rather than three. Two supplies of one
+name at two voltages are refused, naming both: "PWR1 and PWR2 are both named
+VCC but set to 5 V and 3.3 V." A label of the same name joins the supply.
+
+**A name stays on its own sheet.** The inside of a block is a sheet of its
+own: a label in it joins only the labels in the same copy of the block, and
+a port is still the way through the box's edge. Boxing up a label whose
+namesake stays outside is refused, since the box would cut the net. Supplies
+are the exception, as the rail they stand for reaches everywhere. So a paste
+inside a block is refused when its supplies would join two rails of the
+drawing or of another block, as one on the drawing is. A wire or a voltage
+inside a block that puts a supply on a rail held at another voltage outside
+is reported there, as it is on the drawing. A port is not placed where the
+new pin it gives every copy of the block would land on a wire outside.
+
+Drawings from before read as they did, with one difference: supplies at the
+same voltage in different places are now one net with one source. Every
+point is at the voltage it was at, so a run gives the same answer, but the
+scope lists that rail once, and the rail's current is read at the first of
+its symbols.
+
+[#126](https://github.com/repath-sim/repath/pull/126), [#127](https://github.com/repath-sim/repath/pull/127), [#129](https://github.com/repath-sim/repath/pull/129)
+
+---
+
+## 12 December 2026 — Circuits on a breadboard
+
+**Build a circuit on a breadboard, the way it goes together on the bench,
+and run it.** File, New breadboard gives an 830-hole board with its four
+rails. The palette then offers what plugs in: resistors, LEDs, ceramic
+capacitors, push buttons, potentiometers, a 9 V battery on flying leads,
+and an Arduino Uno that sits beside the board. Drop a part and its legs go
+into the holes under it, with the strips they join lit before you let go.
+Drag it to move it, drag a leg end to bend that leg, press R to turn it.
+Drag from a hole to draw a jumper, choose its colour in the inspector, and
+double-click it to put a bend in it. A resistor shows its value in colour
+bands. Every edit goes into the trace by hole name (`plug R1 c12 c16`), so a
+board can be reported and replayed like a drawing.
+
+**The board runs on the same engine as a schematic, and shows the run where
+it happens.** Strips are tinted with their voltage, LEDs glow and burn out,
+the Uno's L and ON LEDs light, a button is held with a press and a pot turned
+with a drag. Hover a hole and everything it connects to lights up, with the
+hole's name, the net and its voltage. During a run a click picks a part or a
+jumper to read in the inspector, the Uno with its serial output among them.
+With no Uno on the board, the battery's minus lead is 0 V, as the black probe
+would be.
+
+**The board says what is wrong, in its own words.** Both legs of a part in
+one strip, a part shorted through a jumper, a push button turned the wrong
+way, a leg alone in its strip or not plugged in, a jumper one hole off, a
+rail that nothing powers, a battery with no path to 0 V and an LED the wrong
+way round are listed under "Check the board" in the issues box: "Both legs of
+R1 are in strip 12 a-e, so no current goes through it." Each one is marked on
+its strips; hover it to light it, click it to select the part. A failed run
+marks the strips of the nets it names.
+
+**Four examples to start from:** an LED on a battery, and the Arduino Uno
+with an LED blinking on pin 13, a button with a pull-down lighting that LED,
+and a potentiometer on A0 whose reading goes to the serial monitor as you
+turn it.
+
+Files and links are now written as format 3. A board needs it, and a build
+from before it would open a board as a pile of unwired parts, so an older
+tab refuses every new link and asks for a reload, as it did for format 2.
+
+Not yet: a schematic made from a board, current dots on the board, split
+rails, the 400-hole board, the power module, chips on the board and scope
+probes on a hole. Traces are named after nets until then.
+
+[#120](https://github.com/repath-sim/repath/pull/120),
+[#121](https://github.com/repath-sim/repath/pull/121),
+[#122](https://github.com/repath-sim/repath/pull/122),
+[#123](https://github.com/repath-sim/repath/pull/123),
+[#124](https://github.com/repath-sim/repath/pull/124),
+[#125](https://github.com/repath-sim/repath/pull/125)
 
 ---
 

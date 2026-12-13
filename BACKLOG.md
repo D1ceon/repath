@@ -24,7 +24,7 @@ Each one should either move into Must/Should below, or be documented in the UI.
 | Switch | AC stamp ignores the control-voltage dependence | Correct for a switch used as a switch, wrong for one used as a modulator |
 | Switch | A click during a sweep lands at the newest instant, never in the past | The run only goes forwards; to see an operation at a particular moment, schedule it and sweep through that moment |
 | Live edits | A value changed during a sweep — a resistance, a capacitance, an inductance, a source's level, a potentiometer's wiper or a variable capacitor's setting — lands at the newest instant, like a click on a switch, and everything solved before it stays as it was. A capacitor keeps its charge across the change and an inductor its flux, so turning a capacitance down raises the voltage across it, as on the bench. Anything else still starts the run again: a part or wire added, moved or removed, a type changed, a program loaded, the temperature, a source's frequency, timing or waveform shape, a resistor's temperature coefficients, a capacitor's initial voltage, a transformer's or fuse's values | Scrubbing back past an edit shows the samples solved with the old value, but the part's label and inspector show the value as it is now, since the drawing keeps one value per part. The edit instants are kept with the run (`retunes`), not in a `.repath` file, link or draft, so a reopened circuit starts from the newest values rather than replaying the turns. Left out of the versioned format on purpose: a document holds the circuit and how it is run, never a run — the samples and the switch operations are not in it either — and the retunes alone cannot replay one, since the drawing already holds the values they changed to and not the ones they changed from. Saving a run would mean a new format version carrying the starting netlist's values, the operations and the retunes together. A frequency changed live would make a sine's phase jump, which no real generator does, so it restarts on purpose |
-| Supply | Each symbol is its own ideal source to ground, not a named net | Three on one rail is three currents rather than one, and two wired together build one source and a warning |
+| Supply | Supplies of one name, on any sheet, are one net held by one ideal source: the first of them in the drawing. Unnamed, a supply is named after its voltage (`5V`) | The rail's whole current is read at that first symbol and none at the others, though the wires to each show their own run's share. A box's pin reports none of a shared rail's current, since how much of it crosses the pin rather than reaching a load by name is not defined. Two of one name at two voltages are refused; two of different names wired together still build one source and a warning, unless a name then holds another run of wire at a voltage other than its own, which is refused. A DC sweep set to a supply whose rail is held by a supply inside a block turns nothing, since the sweep reaches only the drawing's own sources |
 | Logic bridge | A tri-state net switching too fast to resolve is averaged as though it were always driven: its high-impedance intervals count as mid-rail through the bridge's output resistance | An LED or RC fed by a fast tri-state bus sits nearer mid-supply than it should; resolved edge by edge (slower nets, or a narrower window) it is right |
 | Op-amp | One pole, and no CMRR, PSRR or output current limit | Bandwidth, slew rate, offset, bias current and output resistance are modelled; a design that fails on common-mode rejection will not fail here |
 | Temperature | One number for the whole circuit; no self-heating and no per-part rise | A resistor dissipating a watt is at the same temperature as the air around it |
@@ -82,6 +82,10 @@ Each one should either move into Must/Should below, or be documented in the UI.
 | Canvas | Labels are placed per part, with no collision avoidance between them | Two parts a symbol's width apart can have a name and a reading land on each other |
 | Editor | Deleting heals a gap only for a two-pin part wired on both sides | Anything with three pins leaves stubs, since no pairing is obviously right |
 | Editor | History still stores whole-document snapshots | Bounded now (100 entries or 8 MB, whichever comes first) but not a delta log |
+| Breadboard | The rail holes sit on the same 0.1 in lattice as the columns, where many real boards set them half a pitch over; the rails run unbroken end to end, and there is only the 830-hole board | Nothing electrical changes, since nothing is plugged across a rail and a column. A board whose rails stop halfway, the classic "my rail is dead past the middle", cannot be built yet |
+| Breadboard | No current dots on the board: the conductors are strips and jumpers, not wires, and the dots are spread along wire segments | Current is read on a part or a jumper by hover and in the inspector, and the schematic still animates it |
+| Breadboard | The scope's traces are named after nets; no probe clips onto a hole | A board's signals are plotted by what they join (`U1.A0 · RV1.wiper`), not by a name chosen for them |
+| Breadboard | The Uno and a battery's body are laid out beside the board, not placed by hand; jumpers from the Uno's headers in the examples carry bends that assume that layout | Neither can be moved out of the way. A change to where the Uno is laid out moves its sockets out from under the examples' bends, which still connect but no longer run neatly round the board |
 | Router | Widening the search box is a fixed ladder (12 then 40 cells) | An obstacle wider than 40 cells is still routed through rather than around |
 | Blocks | A box that grows wider (a longer name, a longer port name) grows over whatever stands beside it | The wires follow the pins; a part under the box has to be moved out by hand. A longer name only grows the box downward, under the ports, for the same reason |
 | Subcircuit | An `X` line inside a definition is reported, not expanded | A subcircuit built out of other subcircuits imports as its outer layer only |
@@ -284,16 +288,38 @@ because each step is what makes the next one worth having:
 
 ### Editor
 
-- [ ] **Circuits on a breadboard** — parts plugged into an 830-hole board and
-      wired with jumpers, simulated by the same engine, with the beginner's
-      mistakes shown on the strips. Then a schematic made from a board, then
-      both kept in step; "net names that join" below comes before that
-      second stage. Design and first pull requests in
-      [docs/design/breadboard.md](docs/design/breadboard.md).
-- [ ] **Text labels, and net names that join** — free text anywhere on the
-      drawing, and a name that makes two distant points one net so a wire does not
-      have to cross the page. A probe already names a signal for the scope; what
-      it cannot do is connect anything.
+- [x] **Circuits on a breadboard, stage 1** — parts plugged into an 830-hole
+      board and wired with jumpers, the Uno beside it, simulated by the same
+      engine, with the beginner's mistakes shown on the strips and four
+      examples (#120 to #125). Design in
+      [docs/design/breadboard.md](docs/design/breadboard.md). *Open:* a trace
+      with an undo past New breadboard, Clear circuit or an opened example
+      does not replay, as the trace starts again at each of them.
+- [ ] **A schematic made from a board** (stage 2 of the breadboard design) —
+      drawn from the board's netlist, kept stable as the board is edited,
+      read-only, and checked against the board's own partition before it is
+      shown. Net labels (#126) are what makes it readable: the 5 V net is a
+      label on each pin, not wires across the page.
+- [ ] **Board and schematic kept in step** (stage 3) — a part added in one
+      view appears unplaced in the other; a connection one has and the other
+      lacks is drawn as a dashed line until someone wires it, never wired for
+      them.
+- [ ] **More on the board** — split rails as a board setting, the 400-hole
+      board, the plug-in power module (5 V and 3.3 V onto the rails), DIP
+      chips straddling the channel (each footprint from the chip's pin
+      layout), the Nano, a scope probe clipped onto a hole, current dots
+      along strips and jumpers, and the Uno and battery moved by hand.
+- [x] **Net names that join** — a net label joins every label of its name on
+      its sheet (the drawing, or the inside of one placed block), and supplies
+      of one name are one rail on every sheet, named after their voltage when
+      not named by hand (#126). A label named GND is on ground. An edit inside
+      a block cannot join two nets outside it with nothing said (#127, #129).
+      *Open:* opening a box whose label meets a namesake outside is refused
+      with the advice to move the parts clear, where renaming is what helps.
+      A pin that moves on the box — its port turned round or reordered — has
+      its own wire re-routed, but is not checked against a wire end already
+      where it lands.
+- [ ] **Text labels** — free text anywhere on the drawing, joining nothing.
 - [ ] **Buses** for digital, with `d[7:0]` notation.
 - [ ] **Align and distribute** on a multi-selection.
 - [x] **Component search** in the palette, by name or part number, and `Ctrl+K`

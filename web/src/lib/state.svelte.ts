@@ -27,7 +27,7 @@ import { Acquisition } from './acquire';
 import { liveChanges, type RetuneAt } from './retune';
 import { nameRefusal } from './entry';
 import type { Capture } from './capture';
-import { Trace, wireRef, type Step } from './trace';
+import { Trace, endName, readEndName, wireRef, type EndToken, type JumperRef, type Step } from './trace';
 import type { CircuitSettings, SharedCircuit } from './share';
 import {
 	DEFAULT_DC_START,
@@ -36,6 +36,7 @@ import {
 	currentCandidates,
 	dcSweepValues,
 	pickSweepSource,
+	sweptRail,
 	sweepSources
 } from './dc-sweep';
 import { DEFAULT_TRIGGER, compactTrigger, readTrigger, type TriggerSettings } from './trigger';
@@ -75,6 +76,9 @@ import {
 	followPorts,
 	interior,
 	joinedByBoxing,
+	landedPins,
+	type LandedPin,
+	splitByBoxing,
 	outgrownPins,
 	planBlock,
 	reattachCopies,
@@ -95,6 +99,7 @@ import {
 	blockOf,
 	GRID,
 	defaultParams,
+	freshLabelName,
 	definitionFor,
 	definitionOf,
 	CONTACTS,
@@ -129,18 +134,25 @@ import {
 	type Wire
 } from './schematic/model';
 import { elbow, rerouteMoved, routeWire, type RouteBetween } from './schematic/route';
-import { compileSchematic, type CompileResult } from './schematic/netlist';
+import { compileSchematic, railWarningsBeyond, type CompileResult } from './schematic/netlist';
 import {
 	compileBreadboard,
+	holeKey,
 	plugRefusal,
 	type Breadboard,
 	type CompiledBreadboard,
+	type Jumper,
+	type JumperColour,
+	type LegEnd,
 	type Placement
 } from './breadboard/lower';
-import { footprintOf } from './breadboard/footprints';
-import { breadboardRefusal, keptBreadboard, rekeyBreadboard } from './breadboard/stored';
+import { footprintOf, type Footprint } from './breadboard/footprints';
+import { JUMPER_COLOURS, breadboardRefusal, keptBreadboard, rekeyBreadboard } from './breadboard/stored';
+import { onBoard, sameEnd, turnedPlacement } from './breadboard/edit';
+import { layTable } from './breadboard/table';
+import { findMistakes, reversedLeds, type BoardMistake } from './breadboard/mistakes';
 import { serialBytes, usbSerialName, type LineEnding } from './schematic/serial';
-import { joinedByPaste, mergeSubcircuits, reachedDefinitions, renameSubcircuitKinds } from './schematic/paste';
+import { bridgedByPaste, joinedByPaste, mergeSubcircuits, reachedDefinitions, renameSubcircuitKinds } from './schematic/paste';
 import {
 	buildConnectivity,
 	netLabel,
@@ -171,6 +183,10 @@ const runTool = (tool: Tool): boolean =>
 
 /** What a refused edit says while a run is going. */
 export const LOCKED_NOTE = 'Stop to edit.';
+
+/** What an edit to a board says with none shown. */
+const NO_BOARD = 'There is no breadboard here.';
+const MID_DRAG = 'Finish the drag first.';
 
 export interface ProbeInfo {
 	/** Stable handle: a grid point the net passes through. */
@@ -365,6 +381,9 @@ function entryBytes(entry: HistoryEntry): number {
  */
 const PASTE_TRIES = 8;
 
+/** What to do about a port whose pin would land on something outside its block. */
+const CLEAR_OUTSIDE = 'Clear that place outside the block first.';
+
 /**
  * How long a run lasts before anybody has said otherwise.
  *
@@ -493,6 +512,10 @@ class AppState {
 	 * parts are drawn.
 	 */
 	breadboard = $state<Breadboard | null>(null);
+	/** The colour the next jumper is drawn in: the last one chosen, so a run of red rail jumpers is quick. */
+	jumperColour = $state<JumperColour>('red');
+	/** What the board last refused, to be said where it happened; counted, so the same words twice are said twice. */
+	boardNote = $state<{ text: string; serial: number } | null>(null);
 	#tool = $state<Tool>({ mode: 'select' });
 	/**
 	 * What a press on the drawing does. While the run locks the drawing only
@@ -1191,6 +1214,54 @@ class AppState {
 			compileSchematic(this.schematic, this.temperature + 273.15, this.sample, this.logicFamily)
 	);
 
+	/** The mistakes on the board that show without a run: shorts, floating legs, rails nothing powers. */
+	private boardChecks = $derived.by((): BoardMistake[] => {
+		const board = this.compiledBreadboard;
+		return board && this.breadboard ? findMistakes(this.schematic, this.breadboard, board) : [];
+	});
+
+	/** The last LEDs found the wrong way round, kept while the same, so the list does not change every frame. */
+	private reversed: BoardMistake[] = [];
+
+	/** LEDs the wrong way round at the instant the run shows. */
+	private runChecks = $derived.by((): BoardMistake[] => {
+		const board = this.compiledBreadboard;
+		const run = this.result;
+		let found: BoardMistake[] = [];
+		if (board && this.breadboard && run && this.analysis === 'transient') {
+			const at = sampleIndexAt(run.time, this.playbackTime);
+			found = reversedLeds(this.schematic, this.breadboard, board, (net) => {
+				const node = board.compiled.names.get(net)?.analog;
+				if (!node) return undefined;
+				return node === 'gnd' ? 0 : run.signals.get(`v(${node})`)?.[at];
+			});
+		}
+		const before = this.reversed;
+		// The same LEDs, saying the same, in the same strips: a leg moved to a strip on the same net is not the same.
+		const sign = (m: BoardMistake) => `${m.id}|${m.message}|${m.strips.join(',')}`;
+		const same = found.length === before.length && found.every((m, i) => sign(m) === sign(before[i]));
+		return same ? before : (this.reversed = found);
+	});
+
+	/** What is wrong on the board, in its own words: what the issues box lists and the board marks. */
+	boardMistakes = $derived([...this.boardChecks, ...this.runChecks]);
+
+	/**
+	 * The compile's warnings, less those a board mistake says better: a short
+	 * is said in strips and jumpers there, not as a wire crossing a part.
+	 * Inside a block, with the supplies the whole drawing finds at two
+	 * voltages on one net, which the inside alone cannot see.
+	 */
+	warnings = $derived.by((): string[] => {
+		const replaced = new Set(this.boardMistakes.flatMap((m) => (m.replaces ? [m.replaces] : [])));
+		const own = this.compiled.warnings;
+		const all = this.depth > 0 ? [...own, ...railWarningsBeyond(own, this.circuit.warnings)] : own;
+		return replaced.size === 0 ? all : all.filter((warning) => !replaced.has(warning));
+	});
+
+	/** The board mistake whose entry is under the pointer, by its id: lit on the board. */
+	hoverMistake = $state<string | null>(null);
+
 	/**
 	 * The whole circuit compiled, wherever the editor stands.
 	 *
@@ -1246,7 +1317,10 @@ class AppState {
 	/** The sources on the drawing a DC sweep can turn. */
 	dcSources = $derived(sweepSources(this.schematic, this.compiled.netlist));
 	/** The one it does turn. */
-	dcSwept = $derived(pickSweepSource(this.dcSources, this.dcSource));
+	dcSwept = $derived.by(() => {
+		const wanted = sweptRail(this.schematic, this.dcSources, this.dcSource);
+		return wanted === null ? null : pickSweepSource(this.dcSources, wanted);
+	});
 	/** The values the sweep would solve at, or why it cannot. */
 	dcPlan = $derived(dcSweepValues(this.dcStart, this.dcStop, this.dcStep));
 	/** The parts whose current a DC sweep could plot. */
@@ -1267,6 +1341,17 @@ class AppState {
 	selectedInstances = $derived(
 		this.schematic.instances.filter((i) => this.selection.includes(i.id))
 	);
+
+	/** The jumper selected, when it is all that is. */
+	selectedJumper = $derived.by((): Jumper | null => {
+		if (!this.breadboard || this.depth > 0 || this.selection.length !== 1) return null;
+		return this.breadboard.jumpers.find((jumper) => jumper.id === this.selection[0]) ?? null;
+	});
+
+	/** Whether the circuit is shown, and edited, on its breadboard: there is one, and no block is open. */
+	get onBoard(): boolean {
+		return this.breadboard !== null && this.depth === 0;
+	}
 
 	/**
 	 * The group the selection *is*, if it is exactly one: every member selected
@@ -1437,7 +1522,9 @@ class AppState {
 	private stillPresent(ids: readonly string[]): string[] {
 		const present = new Set([
 			...this.schematic.instances.map((i) => i.id),
-			...this.schematic.wires.map((w) => w.id)
+			...this.schematic.wires.map((w) => w.id),
+			// A jumper is selected as a part is, on the board at the top level.
+			...(this.depth === 0 ? (this.breadboard?.jumpers ?? []) : []).map((j) => j.id)
 		]);
 		return ids.filter((id) => present.has(id));
 	}
@@ -1492,6 +1579,11 @@ class AppState {
 			this.notice = `Cannot put ${block.name} here: it would be inside itself.`;
 			return null;
 		}
+		// Only a port can join anything outside, and only inside a block. A pin
+		// that had already landed before is said on leaving, not held against
+		// this port.
+		const was = kind === 'port' && this.outside.length > 0 ? this.snapshot() : null;
+		const landedBefore = was ? this.landedNames() : null;
 		this.checkpoint();
 		const instance: Instance = {
 			id: freshId(),
@@ -1502,9 +1594,24 @@ class AppState {
 			rotation,
 			params: defaultParams(kind)
 		};
-		this.trace.record({ op: 'place', kind, x, y, rotation });
+		// A new label is named for itself, so it joins nothing until it is
+		// renamed or copied, and what it is called is on the drawing. Never a
+		// name already in use: that would join it by accident.
+		if (kind === 'label') instance.params.net = freshLabelName(this.schematic.instances, instance.name);
 		this.schematic.instances.push(instance);
 		this.makeRoomFor(instance);
+		// A port inside a block is a new pin on every copy, and one landing on a
+		// wire outside would join it there with nothing said.
+		const landed = landedBefore ? this.newlyLanded(landedBefore) : null;
+		if (was && landed) {
+			this.schematic = adopt(JSON.parse(was.document) as Schematic);
+			this.selection = this.stillPresent(was.selection);
+			this.withdrawCheckpoint(was);
+			this.notice = `Not placed: ${landed.pin} would be on the same net as ${landed.on}. ${CLEAR_OUTSIDE}`;
+			return null;
+		}
+		// Written down once placed: a replay stops at a step that is refused.
+		this.trace.record({ op: 'place', kind, x, y, rotation });
 		this.selection = [instance.id];
 		return instance;
 	}
@@ -1579,7 +1686,13 @@ class AppState {
 	deleteSelection(route: RouteBetween = this.router()): void {
 		if (this.selection.length === 0 || this.dragging) return;
 		if (!this.onlyProbes(this.selection) && this.refuse()) return;
-		this.trace.record({ op: 'delete', ...this.selectionRef() });
+		const chosen = new Set(this.selection);
+		const jumpers = this.onBoard ? this.breadboard!.jumpers.filter((jumper) => chosen.has(jumper.id)) : [];
+		this.trace.record({
+			op: 'delete',
+			...this.selectionRef(),
+			...(jumpers.length > 0 ? { jumpers: jumpers.map((jumper) => this.jumperRef(jumper)) } : {})
+		});
 		this.checkpoint();
 		const doomed = new Set(this.selection);
 
@@ -1630,6 +1743,13 @@ class AppState {
 
 		// Removing a component can leave two wires meeting at a bare point.
 		this.tidyWires();
+
+		// On the board, what was deleted takes its legs and jumpers with it, as a saved file would.
+		if (this.onBoard) {
+			const board = this.breadboard!;
+			const left = { ...board, jumpers: board.jumpers.filter((jumper) => !doomed.has(jumper.id)) };
+			this.breadboard = keptBreadboard(this.schematic, $state.snapshot(left) as Breadboard);
+		}
 	}
 
 	/**
@@ -1676,6 +1796,41 @@ class AppState {
 	}
 
 	/**
+	 * Turn the parts selected on the board: a rigid one a quarter turn about
+	 * its first leg, a flexible one with its legs swapped. All of them or none,
+	 * and the board says why when it is none.
+	 */
+	private turnOnBoard(): string | null {
+		const breadboard = this.breadboard!;
+		const table = layTable(this.schematic, breadboard);
+		const chosen = new Set(this.selection);
+		const turned: Array<{ part: Instance; next: Placement }> = [];
+		for (const placement of breadboard.placements) {
+			const part = chosen.has(placement.part) && this.schematic.instances.find((i) => i.id === placement.part);
+			const next = part && turnedPlacement(table, breadboard, placement, part);
+			if (part && next) turned.push({ part, next });
+		}
+		if (turned.length === 0) return null;
+		// Each against the others where they end up, not where they were.
+		const ids = new Map(turned.map(({ next }) => [next.part, next] as const));
+		const working: Breadboard = { ...breadboard, placements: breadboard.placements.map((p) => ids.get(p.part) ?? p) };
+		for (const { part, next } of turned) {
+			const refused = this.legsRefusal(part, next, working);
+			if (refused) {
+				this.sayOnBoard(refused);
+				return refused;
+			}
+		}
+		this.trace.record({ op: 'rotate', ...this.selectionRef() });
+		this.checkpoint();
+		for (const { next } of turned) {
+			const at = breadboard.placements.findIndex((p) => p.part === next.part);
+			breadboard.placements[at] = $state.snapshot(next) as Placement;
+		}
+		return null;
+	}
+
+	/**
 	 * Turn the selection a quarter turn, bringing its wires along.
 	 *
 	 * The whole selection orbits its own centre, rather than each part spinning
@@ -1691,6 +1846,10 @@ class AppState {
 	rotateSelection(route: RouteBetween = this.router()): void {
 		if (this.selection.length === 0 || this.dragging) return;
 		if (this.refuse()) return;
+		if (this.onBoard) {
+			this.turnOnBoard();
+			return;
+		}
 		const chosen = new Set(this.selection);
 		const rotating = this.schematic.instances.filter((i) => chosen.has(i.id));
 		const turning = this.schematic.wires.filter((w) => chosen.has(w.id));
@@ -2482,16 +2641,28 @@ class AppState {
 	 * Put a part's legs where `placement` says, as one step, or say why not:
 	 * a hole that is not there or already has something in it, a leg the part
 	 * does not have. A part already on the board is moved, so its own legs do
-	 * not stand in its way. The gestures that call this come with the board's
-	 * editor; this is the edit they make.
+	 * not stand in its way.
 	 */
 	plug(placement: Placement): string | null {
 		if (this.refuse()) return LOCKED_NOTE;
-		if (this.dragging) return null;
+		if (this.dragging) return MID_DRAG;
 		const breadboard = this.breadboard;
-		if (!breadboard || this.depth > 0) return 'There is no breadboard here.';
+		if (!breadboard || this.depth > 0) return NO_BOARD;
 		const part = this.schematic.instances.find((i) => i.id === placement.part);
 		if (!part) return null;
+		const refused = this.legsRefusal(part, placement, breadboard);
+		if (refused) return refused;
+		this.trace.record({ op: 'plug', part: part.name, ends: this.legTokens(part.kind, placement), rotation: placement.rotation });
+		this.checkpoint();
+		const copy = $state.snapshot(placement) as Placement;
+		const at = breadboard.placements.findIndex((p) => p.part === part.id);
+		if (at < 0) breadboard.placements.push(copy);
+		else breadboard.placements[at] = copy;
+		return null;
+	}
+
+	/** Why a part's legs cannot go where `placement` says on this board, or null when they can. */
+	private legsRefusal(part: Instance, placement: Placement, breadboard: Breadboard): string | null {
 		const footprint = footprintOf(part.kind);
 		if (!footprint) return `${part.name} cannot go on a breadboard.`;
 		const legs = new Set(footprint.legs.map((leg) => leg.name));
@@ -2504,16 +2675,211 @@ class AppState {
 			if (!('on' in end)) continue;
 			const refused = plugRefusal(this.schematic, others, end);
 			if (refused) return refused;
-			const key = `${end.on}:${end.hole}`;
+			const key = holeKey(end.on, end.hole);
 			if (used.has(key)) return `Two of ${part.name}'s legs are in ${end.hole}.`;
 			used.add(key);
 		}
-		this.checkpoint();
-		const copy = structuredClone($state.snapshot(placement)) as Placement;
-		const at = breadboard.placements.findIndex((p) => p.part === part.id);
-		if (at < 0) breadboard.placements.push(copy);
-		else breadboard.placements[at] = copy;
 		return null;
+	}
+
+	/**
+	 * Put a new part on the board, its legs where `legs` says, as one step, or
+	 * say why not. A part that holds sockets, as an Uno does, has no legs: it
+	 * sits beside the board.
+	 */
+	addToBoard(kind: string, legs: Record<string, LegEnd>, rotation: Rotation = 0): string | null {
+		if (this.refuse()) return LOCKED_NOTE;
+		if (this.dragging) return MID_DRAG;
+		const breadboard = this.breadboard;
+		if (!breadboard || this.depth > 0) return NO_BOARD;
+		if (!onBoard(kind)) return 'That part cannot go on a breadboard.';
+		const instance: Instance = {
+			id: freshId(),
+			kind,
+			name: nextName(this.schematic.instances, kind),
+			x: 0,
+			y: 0,
+			rotation: 0,
+			params: defaultParams(kind)
+		};
+		const placement: Placement | null = footprintOf(kind) ? { part: instance.id, legs, rotation } : null;
+		if (placement) {
+			const refused = this.legsRefusal(instance, placement, breadboard);
+			if (refused) return refused;
+		}
+		this.trace.record({ op: 'add', kind, ends: placement ? this.legTokens(kind, placement) : [], rotation });
+		this.checkpoint();
+		this.schematic.instances.push(instance);
+		if (placement) breadboard.placements.push($state.snapshot(placement) as Placement);
+		this.selection = [instance.id];
+		return null;
+	}
+
+	/** Why a jumper cannot have these ends, or null when it can. `except` is the jumper being moved. */
+	private jumperRefusal(breadboard: Breadboard, ends: readonly LegEnd[], except: string | null): string | null {
+		const kept = keptBreadboard(this.schematic, breadboard);
+		const others = { ...kept, jumpers: kept.jumpers.filter((jumper) => jumper.id !== except) };
+		if (sameEnd(ends[0], ends[1])) return 'A jumper goes from one hole to another.';
+		for (const end of ends) {
+			if (!('on' in end)) continue;
+			const refused = plugRefusal(this.schematic, others, end);
+			if (refused) return refused;
+		}
+		return null;
+	}
+
+	/** Put a jumper from one hole to another, in the colour last chosen, as one step, or say why not. */
+	addJumper(from: LegEnd, to: LegEnd, colour: JumperColour = this.jumperColour): string | null {
+		if (this.refuse()) return LOCKED_NOTE;
+		if (this.dragging) return MID_DRAG;
+		const breadboard = this.breadboard;
+		if (!breadboard || this.depth > 0) return NO_BOARD;
+		const refused = this.jumperRefusal(breadboard, [from, to], null);
+		if (refused) return refused;
+		this.trace.record({ op: 'jumper', from: this.endToken(from), to: this.endToken(to), colour });
+		this.checkpoint();
+		const jumper: Jumper = { id: freshId(), from: $state.snapshot(from), to: $state.snapshot(to), colour };
+		breadboard.jumpers.push(jumper);
+		this.selection = [jumper.id];
+		return null;
+	}
+
+	/** Move a jumper's ends, keeping its colour and bends, as one step, or say why not. */
+	moveJumper(id: string, from: LegEnd, to: LegEnd): string | null {
+		if (this.refuse()) return LOCKED_NOTE;
+		if (this.dragging) return MID_DRAG;
+		const breadboard = this.breadboard;
+		if (!breadboard || this.depth > 0) return NO_BOARD;
+		const jumper = breadboard.jumpers.find((j) => j.id === id);
+		if (!jumper || (sameEnd(jumper.from, from) && sameEnd(jumper.to, to))) return null;
+		const refused = this.jumperRefusal(breadboard, [from, to], id);
+		if (refused) return refused;
+		this.trace.record({ op: 'rejumper', jumper: this.jumperRef(jumper), from: this.endToken(from), to: this.endToken(to) });
+		this.checkpoint();
+		jumper.from = $state.snapshot(from);
+		jumper.to = $state.snapshot(to);
+		return null;
+	}
+
+	/** Give a jumper another colour, which the next one drawn takes too. */
+	setJumperColour(id: string, colour: JumperColour): string | null {
+		if (this.refuse()) return LOCKED_NOTE;
+		const jumper = this.breadboard?.jumpers.find((j) => j.id === id);
+		if (!jumper) return null;
+		this.jumperColour = colour;
+		if (jumper.colour === colour) return null;
+		this.trace.record({ op: 'colour', jumper: this.jumperRef(jumper), colour });
+		this.checkpoint();
+		jumper.colour = colour;
+		return null;
+	}
+
+	/** Put a jumper's bends where `bends` says: corners for drawing only. */
+	setJumperBends(id: string, bends: readonly Point[]): string | null {
+		if (this.refuse()) return LOCKED_NOTE;
+		if (this.dragging) return MID_DRAG;
+		const jumper = this.breadboard?.jumpers.find((j) => j.id === id);
+		if (!jumper) return null;
+		const was = jumper.bends ?? [];
+		if (was.length === bends.length && was.every((b, i) => b.x === bends[i].x && b.y === bends[i].y)) return null;
+		this.trace.record({ op: 'bends', jumper: this.jumperRef(jumper), points: bends.map((b) => ({ x: b.x, y: b.y })) });
+		this.checkpoint();
+		if (bends.length > 0) jumper.bends = bends.map((b) => ({ x: b.x, y: b.y }));
+		else delete jumper.bends;
+		return null;
+	}
+
+	/**
+	 * Start a new circuit on an empty breadboard, as one step that can be
+	 * undone, as clearing is. Any block open for editing is left first.
+	 */
+	newBreadboard(): string | null {
+		if (this.dragging) return MID_DRAG;
+		// A run is stopped first, as the menus have it; a replay is told so.
+		if (this.refuse()) return LOCKED_NOTE;
+		while (this.depth > 0) this.leaveBlock();
+		this.clear();
+		this.trace.record({ op: 'breadboard' });
+		this.breadboard = {
+			boards: [{ id: freshId(), x: 0, y: 0, size: '830', rails: 'continuous' }],
+			placements: [],
+			jumpers: []
+		};
+		// Fitted as any board that arrives is, wherever the last one was in view.
+		this.arrivals++;
+		return null;
+	}
+
+	/** Something the board refused, to be said beside it. */
+	private sayOnBoard(text: string): void {
+		this.boardNote = { text, serial: (this.boardNote?.serial ?? 0) + 1 };
+	}
+
+	/** How a trace writes an end: see `EndToken`. */
+	private endToken(end: LegEnd | undefined): EndToken {
+		if (!end) return '-';
+		if (!('on' in end)) return `${end.x},${end.y}`;
+		const holder = this.schematic.instances.find((i) => i.id === end.on);
+		if (holder) return `${endName(holder.name)}.${end.hole}`;
+		const index = this.breadboard?.boards.findIndex((board) => board.id === end.on) ?? -1;
+		return index > 0 ? `${index + 1}/${end.hole}` : end.hole;
+	}
+
+	/** An end read back from a trace; undefined for a leg in nothing, null for one that names nothing here. */
+	private endFromToken(token: EndToken): LegEnd | undefined | null {
+		if (token === '-') return undefined;
+		const air = /^([-\d.e+]+),([-\d.e+]+)$/.exec(token);
+		if (air) {
+			const [x, y] = [Number(air[1]), Number(air[2])];
+			return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
+		}
+		const dot = token.lastIndexOf('.');
+		if (dot > 0) {
+			const name = readEndName(token.slice(0, dot));
+			const holder = this.schematic.instances.find((i) => i.name === name);
+			return holder ? { on: holder.id, hole: token.slice(dot + 1) } : null;
+		}
+		const boards = this.breadboard?.boards ?? [];
+		const numbered = /^(\d+)\/(.+)$/.exec(token);
+		const board = numbered ? boards[Number(numbered[1]) - 1] : boards[0];
+		return board ? { on: board.id, hole: numbered ? numbered[2] : token } : null;
+	}
+
+	/** A part's legs as a trace writes them, in its footprint's order. */
+	private legTokens(kind: string, placement: Placement): EndToken[] {
+		return (footprintOf(kind)?.legs ?? []).map((leg) => this.endToken(placement.legs[leg.name]));
+	}
+
+	/** A part's legs read back from a trace, or why they cannot be. */
+	private legsFromTokens(footprint: Footprint, tokens: readonly EndToken[]): Record<string, LegEnd> | string {
+		if (tokens.length !== footprint.legs.length) return `expected ${footprint.legs.length} ends`;
+		const legs: Record<string, LegEnd> = {};
+		for (const [i, leg] of footprint.legs.entries()) {
+			const end = this.endFromToken(tokens[i]);
+			if (end === null) return `no hole ${tokens[i]}`;
+			if (end) legs[leg.name] = end;
+		}
+		return legs;
+	}
+
+	/**
+	 * How a trace names a jumper: its two ends, and after a `#` which one of
+	 * those with the same ends it is, counting from 1, when it is not the first.
+	 */
+	private jumperRef(jumper: Jumper): JumperRef {
+		const ends = (j: Jumper) => `${this.endToken(j.from)}>${this.endToken(j.to)}`;
+		const name = ends(jumper);
+		const same = (this.breadboard?.jumpers ?? []).filter((j) => ends(j) === name);
+		const index = same.findIndex((j) => j.id === jumper.id);
+		return index > 0 ? `${name}#${index + 1}` : name;
+	}
+
+	/** The jumper a trace names, by its ends and its place among those with the same ends. */
+	private jumperByRef(ref: JumperRef): Jumper | undefined {
+		const [, name, index] = /^(.*?)(?:#(\d+))?$/.exec(ref)!;
+		const ends = (j: Jumper) => `${this.endToken(j.from)}>${this.endToken(j.to)}`;
+		const same = (this.breadboard?.jumpers ?? []).filter((j) => ends(j) === name);
+		return same[index ? Number(index) - 1 : 0];
 	}
 
 	/**
@@ -2801,13 +3167,15 @@ class AppState {
 		const plan = planBlock(this.schematic, memberIds);
 		if (!plan) return null;
 
+		// Taken before the name is chosen: choosing it can drop an unused block
+		// of that name, and a refusal below has to put that back too.
+		const was = this.snapshot();
+		const wasJoined = flatConnectivity(this.schematic);
+		this.checkpoint();
 		const name = this.freeBlockName(
 			this.selectedGroup?.name ?? nextBlockName(this.schematic.blocks ?? [])
 		);
 		this.trace.record({ op: 'box', parts: members.map((i) => i.name), name });
-		const was = this.snapshot();
-		const wasJoined = flatConnectivity(this.schematic);
-		this.checkpoint();
 
 		const block: BlockDef = {
 			id: freshId(),
@@ -2859,10 +3227,10 @@ class AppState {
 		// seen from outside. Checked rather than trusted, and undone rather
 		// than warned about. The parts inside kept their ids under the box's.
 		const prefix = `${placed.id}/`;
-		const joined = joinedByBoxing(wasJoined, this.schematic, (id) =>
-			id === placed.id ? null : id.startsWith(prefix) ? id.slice(prefix.length) : id
-		);
+		const sameAs = (id: string) => (id === placed.id ? null : id.startsWith(prefix) ? id.slice(prefix.length) : id);
+		const joined = joinedByBoxing(wasJoined, this.schematic, sameAs);
 		if (this.refuseJoin(joined, was, 'Boxing these up')) return null;
+		if (this.refuseSplit(splitByBoxing(wasJoined, this.schematic, sameAs), was, 'Boxing these up')) return null;
 		this.tidyWires();
 		this.selection = [placed.id];
 		return block;
@@ -2880,6 +3248,52 @@ class AppState {
 		this.withdrawCheckpoint(was);
 		this.notice = `${what} would put ${joined[0]} on the same net as ${joined[1]}. Move them clear first.`;
 		return true;
+	}
+
+	/**
+	 * Put the drawing back as it was before an edit that would have parted
+	 * `split[0]` from `split[1]`, which a name had joined, and say so.
+	 */
+	private refuseSplit(split: [string, string] | null, was: HistoryEntry, what: string): boolean {
+		if (!split) return false;
+		this.schematic = adopt(JSON.parse(was.document) as Schematic);
+		registerBlocks(this.schematic);
+		this.withdrawCheckpoint(was);
+		this.notice = `${what} would part ${split[0]} from ${split[1]}: a label's name does not reach into a block. Wire them first.`;
+		return true;
+	}
+
+	/**
+	 * The pins that ports added inside the open block would put on something
+	 * outside it on the way out, each with what it lands on.
+	 *
+	 * Each copy of the block gets the new pin when the block is left, and a
+	 * wire outside that already ended where it lands would be joined to it
+	 * with no word. Asked of the document as leaving every level would leave
+	 * it, the copies' wires re-attached first. Only the innermost block: a
+	 * port added further out is asked about when that block is left.
+	 */
+	private newPinLandings(): LandedPin[] {
+		const frame = this.outside.at(-1);
+		if (!frame) return [];
+		const had = new Set(blockPorts(frame.editing).map((port) => port.instance));
+		const fresh = blockPorts({ ...frame.editing, instances: this.schematic.instances, wires: this.schematic.wires })
+			.filter((port) => !had.has(port.instance))
+			.map((port) => port.name);
+		if (fresh.length === 0) return [];
+		const { level, definitions } = this.wholeDrawing();
+		const added = new Map([[BLOCK_PREFIX + frame.editing.id, new Set(fresh)]]);
+		return withKinds(definitions, () => landedPins(level.schematic, added));
+	}
+
+	/** The pins already landed on something: what an edit is not to blame for. */
+	private landedNames(): Set<string> {
+		return new Set(this.newPinLandings().map((landed) => landed.key));
+	}
+
+	/** A pin that landed on something since `before` was taken; or null. */
+	private newlyLanded(before: ReadonlySet<string>): LandedPin | null {
+		return this.newPinLandings().find((landed) => !before.has(landed.key)) ?? null;
 	}
 
 	/**
@@ -2922,15 +3336,17 @@ class AppState {
 			opened.push(...this.open(placed, block, route, wasCalled));
 		}
 		// Opening a box must not change what is joined to what either.
-		const joined = joinedByBoxing(wasJoined, this.schematic, (id) => {
+		const sameAs = (id: string) => {
 			for (const [now, before] of wasCalled) {
 				if (id === now) return before;
 				if (id.startsWith(`${now}/`)) return `${before}/${id.slice(now.length + 1)}`;
 			}
 			return id;
-		});
+		};
+		const joined = joinedByBoxing(wasJoined, this.schematic, sameAs);
 		const what = boxes.length === 1 ? 'Opening the box up' : 'Opening the boxes up';
 		if (this.refuseJoin(joined, was, what)) return;
+		if (this.refuseSplit(splitByBoxing(wasJoined, this.schematic, sameAs), was, what)) return;
 		this.tidyWires();
 		this.selection = this.withGroups(opened);
 	}
@@ -3119,7 +3535,12 @@ class AppState {
 		if (this.outside.length === 0) return;
 		this.trace.record({ op: 'leave' });
 		this.discardRun();
+		// Placing a port is refused where its pin would land on something, but
+		// moving one inside, or turning it round, can still put its pin there.
+		// Leaving is never refused: what landed is said instead.
+		const landed = this.newPinLandings()[0];
 		this.ascend();
+		if (landed) this.notice = `${landed.pin} landed on ${landed.on} and is on its net now. Check the wiring there.`;
 	}
 
 	/** Write the open level back into the one under it and go there: `leaveBlock` without the bookkeeping of a step taken. */
@@ -3709,22 +4130,42 @@ class AppState {
 		// One part on its own is placed rather than pasted: dropped on a wire it
 		// goes in series, and on a pin it joins it, as placing it does.
 		const lone = instances.length === 1 && wires.length === 0;
-		const page = buildConnectivity(this.schematic);
-		const clip = buildConnectivity({ ...lookup, instances, wires });
+		// Without names: a pasted label meeting its namesakes is what it is for.
+		const page = buildConnectivity(this.schematic, [], { names: false });
+		// With block insides too: a name inside a pasted block reaches the page.
+		const pageNamed = flatConnectivity(this.schematic);
+		// Inside a block, with the whole document as well: a supply's name is a
+		// rail on every sheet, so two names wired together here would join two
+		// rails of the drawing, or of another block, that this sheet never shows.
+		const docNamed = this.outside.length > 0 ? flatConnectivity(this.whole) : null;
+		const clip = buildConnectivity({ ...lookup, instances, wires }, [], { names: false });
+
+		// A pasted port inside a block is a new pin on every copy of it.
+		const ports = this.outside.length > 0 && instances.some((i) => i.kind === 'port');
+		const landedBefore = ports ? this.landedNames() : null;
 
 		const was = this.snapshot();
 		this.checkpoint();
 		let joined: [string, string] | null = null;
+		let landed: LandedPin | null = null;
 		for (const { dx, dy } of offsets) {
 			const copyOf = this.pasteAt(dx, dy, reached);
-			joined = lone ? null : joinedByPaste(page, clip, buildConnectivity(this.schematic), copyOf, dx, dy);
-			if (!joined) return;
+			// A lone part meets what it lands on as placing it would, but a block
+			// can still carry two names that join two nets of the page.
+			joined =
+				(lone ? null : joinedByPaste(page, clip, buildConnectivity(this.schematic, [], { names: false }), copyOf, dx, dy)) ??
+				bridgedByPaste(pageNamed, flatConnectivity(this.schematic)) ??
+				(docNamed && bridgedByPaste(docNamed, flatConnectivity(this.whole)));
+			landed = !joined && landedBefore ? this.newlyLanded(landedBefore) : null;
+			if (!joined && !landed) return;
 			this.schematic = adopt(JSON.parse(was.document) as Schematic);
 		}
 		this.selection = this.stillPresent(was.selection);
 		this.withdrawCheckpoint(was);
 		if (joined) {
 			this.notice = `Not pasted: ${joined[0]} would be on the same net as ${joined[1]}. Paste in a clear area.`;
+		} else if (landed) {
+			this.notice = `Not pasted: ${landed.pin} would be on the same net as ${landed.on}. ${CLEAR_OUTSIDE}`;
 		}
 	}
 
@@ -4543,6 +4984,66 @@ class AppState {
 				case 'clear':
 					this.clear();
 					break;
+				case 'breadboard': {
+					const refused = this.newBreadboard();
+					if (refused) return stop(refused);
+					break;
+				}
+				case 'add': {
+					try {
+						definitionOf(step.kind);
+					} catch {
+						return stop(`no part type ${step.kind}`);
+					}
+					const footprint = footprintOf(step.kind);
+					const legs = footprint ? this.legsFromTokens(footprint, step.ends) : {};
+					if (typeof legs === 'string') return stop(legs);
+					const refused = this.addToBoard(step.kind, legs, step.rotation);
+					if (refused) return stop(refused);
+					break;
+				}
+				case 'plug': {
+					const part = this.schematic.instances.find((i) => i.name === step.part);
+					const footprint = part && footprintOf(part.kind);
+					if (!part || !footprint) return stop(`no part on the board named ${step.part}`);
+					const legs = this.legsFromTokens(footprint, step.ends);
+					if (typeof legs === 'string') return stop(legs);
+					const refused = this.plug({ part: part.id, legs, rotation: step.rotation });
+					if (refused) return stop(refused);
+					break;
+				}
+				case 'jumper':
+				case 'rejumper': {
+					const from = this.endFromToken(step.from);
+					const to = this.endFromToken(step.to);
+					if (!from || !to) return stop(`no hole ${from ? step.to : step.from}`);
+					let refused: string | null;
+					if (step.op === 'jumper') {
+						const colour = step.colour as JumperColour;
+						if (!JUMPER_COLOURS.includes(colour)) return stop(`no jumper colour ${step.colour}`);
+						refused = this.addJumper(from, to, colour);
+					} else {
+						const jumper = this.jumperByRef(step.jumper);
+						if (!jumper) return stop(`no jumper ${step.jumper}`);
+						refused = this.moveJumper(jumper.id, from, to);
+					}
+					if (refused) return stop(refused);
+					break;
+				}
+				case 'colour':
+				case 'bends': {
+					const jumper = this.jumperByRef(step.jumper);
+					if (!jumper) return stop(`no jumper ${step.jumper}`);
+					let refused: string | null;
+					if (step.op === 'bends') refused = this.setJumperBends(jumper.id, step.points);
+					else {
+						const colour = step.colour as JumperColour;
+						if (!JUMPER_COLOURS.includes(colour)) return stop(`no jumper colour ${step.colour}`);
+						refused = this.setJumperColour(jumper.id, colour);
+					}
+					if (refused) return stop(refused);
+					break;
+				}
 				case 'import': {
 					// Without this the one step that *creates* a part was skipped, and
 					// every `place` after it threw `unknown component kind` — out of
@@ -4711,9 +5212,19 @@ class AppState {
 						if (!id) return stop(`no wire running ${ref}`);
 						ids.push(id);
 					}
+					for (const ref of step.op === 'delete' ? (step.jumpers ?? []) : []) {
+						const jumper = this.jumperByRef(ref);
+						if (!jumper) return stop(`no jumper ${ref}`);
+						ids.push(jumper.id);
+					}
 					this.selection = ids;
 					if (step.op === 'delete') this.deleteSelection(route);
-					else if (step.op === 'rotate') this.rotateSelection(route);
+					// Locked or mid-drag, rotateSelection's own guards apply, as they did.
+					else if (step.op === 'rotate' && this.onBoard && !this.locked && !this.dragging) {
+						// A turn the board refuses stops the replay there, as any refused step does.
+						const refused = this.turnOnBoard();
+						if (refused) return stop(refused);
+					} else if (step.op === 'rotate') this.rotateSelection(route);
 					else {
 						this.beginMove();
 						this.applyMove(step.dx, step.dy, route);

@@ -33,7 +33,7 @@ import { unfoldBlocks, type Tie } from './blocks';
 import { pinLabel } from './nets';
 import { parseContents } from './memory';
 import { DEFAULT_FAMILY, logicFamily } from './logic';
-import { definitionFor, subcircuitOf, type Instance, type Schematic } from './model';
+import { definitionFor, isGroundName, netNameOf, sheetOf, subcircuitOf, type Instance, type Schematic } from './model';
 import {
 	buildConnectivity,
 	floatingLogicInputs,
@@ -364,6 +364,7 @@ const NO_DC_PATH = new Set([
 	'cccs',
 	'probe',
 	'port',
+	'label',
 	LCD_KIND,
 	MATRIX_KIND,
 	SERVO_KIND
@@ -406,7 +407,50 @@ function compileSignature(
 				net.pins.map((ref) => `${ref.instance.id}:${ref.pin.name}`).join(',')
 		);
 	}
+	parts.push(`lone|${[...(connectivity.lone ?? [])].sort().join(',')}`);
 	return parts.join('\n');
+}
+
+/**
+ * What the compile says of a part with every pin on one net. A breadboard
+ * says it better, in strips and jumpers, and leaves this one out.
+ */
+export function shortedWarning(name: string): string {
+	return `${name} is shorted out: all pins are on the same net. A wire probably crosses it.`;
+}
+
+/** What the compile says of two supplies wired to one net at two voltages, of which the second is used. */
+export function railWarning(name: string, volts: number, used: string, usedVolts: number): string {
+	return `${name} and ${used} are on the same net but set to ${volts} V and ${usedVolts} V. Using ${usedVolts} V.`;
+}
+
+const RAIL_WARNING = /^(.+?) and (.+?)( are on the same net but set to .+ V and .+ V\. Using .+ V\.)$/;
+
+/**
+ * The supplies at two voltages on one net that the whole drawing has and the
+ * inside of a block, compiled alone, does not show.
+ *
+ * Inside a block the issues are the inside's own, compiled as drawn. But a
+ * supply's rail reaches past the box, by its name or through a port, and a
+ * wire drawn or a voltage set in here can put it on a net held at another
+ * voltage outside — which the same edit on the drawing would have reported.
+ * The whole drawing names a part inside a copy under the copy's name
+ * (`B1.PWR1`); a warning about two parts of one copy that the inside already
+ * gives under their own names is left out.
+ */
+export function railWarningsBeyond(inside: readonly string[], whole: readonly string[]): string[] {
+	const said = new Set(inside);
+	const copy = (name: string) => name.slice(0, name.lastIndexOf('.') + 1);
+	return whole.filter((warning) => {
+		const match = RAIL_WARNING.exec(warning);
+		if (match === null) return false;
+		// The same two parts only when both are in one copy: a supply outside
+		// that shares a name with one inside is another part.
+		const [, first, second, rest] = match;
+		const prefix = copy(first);
+		if (prefix === '' || copy(second) !== prefix) return true;
+		return !said.has(`${first.slice(prefix.length)} and ${second.slice(prefix.length)}${rest}`);
+	});
 }
 
 /**
@@ -426,9 +470,16 @@ export function compileSchematic(
 	// boxes themselves still standing where their pins are.
 	const unfolded = unfoldBlocks(sheet);
 	const connectivity = buildConnectivity(unfolded.schematic, [...unfolded.ties, ...ties]);
-	const signature = compileSignature(sheet, unfolded.schematic, connectivity, temperature, seed, family);
+	// The runs of wire alone, which the rail check reads: a jumper between two
+	// runs a name already joins changes nothing else the signature sees.
+	const supplies = unfolded.schematic.instances.filter((i) => i.kind === 'supply');
+	const runs =
+		supplies.length > 1 ? buildConnectivity(unfolded.schematic, [...unfolded.ties, ...ties], { names: false }) : null;
+	const signature =
+		compileSignature(sheet, unfolded.schematic, connectivity, temperature, seed, family) +
+		(runs ? `\nruns|${supplies.map((i) => runs.netOfPin.get(pinKey(i.id, 'v'))).join(',')}` : '');
 	if (lastCompile?.signature === signature) return { ...lastCompile.result, connectivity };
-	const result = compileFresh(sheet, temperature, seed, family, unfolded, connectivity);
+	const result = compileFresh(sheet, temperature, seed, family, unfolded, connectivity, runs);
 	lastCompile = { signature, result };
 	return result;
 }
@@ -439,7 +490,8 @@ function compileFresh(
 	seed: number,
 	family: string,
 	unfolded: ReturnType<typeof unfoldBlocks>,
-	connectivity: Connectivity
+	connectivity: Connectivity,
+	runs: Connectivity | null
 ): CompileResult {
 	const schematic = unfolded.schematic;
 	const errors: string[] = [];
@@ -521,7 +573,10 @@ function compileFresh(
 				? !net ||
 					(net.pins.every((ref) => ref.instance.id === instance.id || ref.instance.id.startsWith(`${instance.id}/`)) &&
 						!net.points.some((key) => drawnPoints.has(key)))
-				: !net || (net.pins.length < 2 && net.points.length < 2);
+				: !net ||
+					(connectivity.lone
+						? connectivity.lone.has(pinKey(instance.id, pin.name))
+						: net.pins.length < 2 && net.points.length < 2);
 			if (alone) {
 				warnings.push(`${pinLabel(instance.name, pin.name)} is not connected to anything.`);
 			}
@@ -540,10 +595,87 @@ function compileFresh(
 				def.pins.map((pin) => connectivity.netOfPin.get(pinKey(instance.id, pin.name)))
 			);
 			if (nets.size === 1 && !nets.has(undefined)) {
-				warnings.push(
-					`${instance.name} is shorted out: all pins are on the same net. A wire probably crosses it.`
+				warnings.push(shortedWarning(instance.name));
+			}
+		}
+	}
+
+	// ---- names ------------------------------------------------------------
+	// Supplies of one name are one rail, so one voltage. Two that disagree
+	// cannot both be right, and picking one would run a circuit nobody drew.
+	const rails = new Map<string, { name: string; volts: number }>();
+	/** Pairs of supplies refused here, so the same-net warning below does not repeat them. */
+	const clashing = new Set<string>();
+	for (const instance of schematic.instances) {
+		if (instance.kind !== 'supply') continue;
+		const net = netNameOf(instance)!;
+		const volts = num(instance, 'voltage', 5);
+		const first = rails.get(net);
+		if (isGroundName(net)) {
+			errors.push(`${instance.name} is named ${net}, the name of ground. Rename it.`);
+		} else if (!first) {
+			rails.set(net, { name: instance.name, volts });
+		} else if (first.volts !== volts) {
+			clashing.add(`${first.name}\u0000${instance.name}`);
+			errors.push(
+				`${first.name} and ${instance.name} are both named ${net} but set to ${first.volts} V and ${volts} V. Set one voltage, or rename one.`
+			);
+		}
+	}
+	// A supply that shares its name carries the whole rail's current, not
+	// what goes through the pin of a block it sits in: counted there, a load
+	// outside fed by name would be reported as crossing the box's edge.
+	const railCount = new Map<string, number>();
+	for (const instance of schematic.instances) {
+		if (instance.kind === 'supply') railCount.set(netNameOf(instance)!, (railCount.get(netNameOf(instance)!) ?? 0) + 1);
+	}
+	// By the rail a supply holds, not its own name: one of a unique name wired
+	// to a shared one carries that rail's remote loads all the same.
+	const supplyNet = (instance: Instance) => connectivity.netOfPin.get(pinKey(instance.id, 'v'));
+	const supplies = schematic.instances.filter((i) => i.kind === 'supply');
+	const sharedNets = new Set(
+		supplies.filter((i) => (railCount.get(netNameOf(i)!) ?? 0) > 1).map(supplyNet)
+	);
+	const sharedRails = new Set(supplies.filter((i) => sharedNets.has(supplyNet(i))).map((i) => i.name));
+	// Each wire run, alone, was held at the voltage of its first supply before
+	// names joined. A run a name now holds at another voltage would change
+	// without a word, so that is refused; a disagreement inside one run is
+	// the old warning below. Said once per net.
+	const nameClash = new Set<number>();
+	if (runs) {
+		const holder = new Map<number, { name: string; volts: number }>();
+		const runHolder = new Map<number, { name: string; volts: number }>();
+		for (const instance of supplies) {
+			const net = supplyNet(instance);
+			const run = runs.netOfPin.get(pinKey(instance.id, 'v'));
+			if (net === undefined || run === undefined || connectivity.nets[net].isGround) continue;
+			const here = { name: instance.name, volts: num(instance, 'voltage', 5) };
+			if (!holder.has(net)) holder.set(net, here);
+			if (runHolder.has(run)) continue;
+			runHolder.set(run, here);
+			const first = holder.get(net)!;
+			const refused =
+				clashing.has(`${first.name}\u0000${here.name}`) || clashing.has(`${here.name}\u0000${first.name}`);
+			if (first.volts !== here.volts && !refused && !nameClash.has(net)) {
+				nameClash.add(net);
+				errors.push(
+					`${here.name} is set to ${here.volts} V, but a name joins it to ${first.name} at ${first.volts} V. Set one voltage, or rename one.`
 				);
 			}
+		}
+	}
+	// A label that joins nothing is most often a name typed two ways.
+	const namesakes = new Map<string, number>();
+	const named = (instance: Instance) => `${sheetOf(instance.id)}\u0000${netNameOf(instance)}`;
+	for (const instance of schematic.instances) {
+		if (netNameOf(instance) !== null) namesakes.set(named(instance), (namesakes.get(named(instance)) ?? 0) + 1);
+	}
+	for (const instance of schematic.instances) {
+		if (instance.kind !== 'label') continue;
+		const net = netNameOf(instance);
+		if (net === null) warnings.push(`${instance.name} has no name, so it joins nothing.`);
+		else if (!isGroundName(net) && namesakes.get(named(instance)) === 1) {
+			warnings.push(`${instance.name} is the only point named ${net}, so it joins nothing.`);
 		}
 	}
 
@@ -566,7 +698,9 @@ function compileFresh(
 	const devices: unknown[] = [];
 	/** Crossings between the domains inside a chip, joined to the automatic ones below. */
 	const chipBridges: unknown[] = [];
-	const portFlow = new Map<string, PortInjection[]>(unfolded.portFlow);
+	const portFlow = new Map<string, PortInjection[]>(
+		[...unfolded.portFlow].map(([id, entries]) => [id, entries.filter((entry) => !sharedRails.has(entry.element))])
+	);
 	let unpoweredChips = 0;
 	/** Nets already held at a voltage by a supply symbol, by net index. */
 	const railed = new Map<number, { name: string; volts: number }>();
@@ -1260,12 +1394,16 @@ function compileFresh(
 			// A port is the same from in here: the box's pin is tied to it, and
 			// the tie is the whole of what it does.
 			case 'port':
+			// A label's name has already joined its net; that is all it does.
+			case 'label':
 				break;
 			case 'supply': {
 				const index = connectivity.netOfPin.get(pinKey(instance.id, 'v'));
 				const net = index === undefined ? undefined : connectivity.nets[index];
 				const volts = num(instance, 'voltage', 5);
 				if (net?.isGround) {
+					// Named GND, it has been refused for that already.
+					if (isGroundName(netNameOf(instance)!)) break;
 					errors.push(
 						`${name} is on the ground net: it cannot be ${volts} V and 0 V.`
 					);
@@ -1277,10 +1415,11 @@ function compileFresh(
 				// saying, because one of the two numbers on the drawing is a lie.
 				const already = index === undefined ? undefined : railed.get(index);
 				if (already) {
-					if (already.volts !== volts) {
-						warnings.push(
-							`${name} and ${already.name} are on the same net but set to ${volts} V and ${already.volts} V. Using ${already.volts} V.`
-						);
+					const refused =
+						clashing.has(`${already.name}\u0000${name}`) || clashing.has(`${name}\u0000${already.name}`);
+					// Refused above where a name carries the disagreement past this run.
+					if (already.volts !== volts && !refused && !nameClash.has(index!)) {
+						warnings.push(railWarning(name, volts, already.name, already.volts));
 					}
 					break;
 				}
