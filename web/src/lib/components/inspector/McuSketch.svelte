@@ -74,16 +74,17 @@ void loop() {
 	 * do, so that Save, a reload or closing the tab does not lose it while the box still
 	 * has focus. The box keeps its draft: an emptied box stays empty until it loses focus.
 	 */
-	let typing: { id: string; name: string; text: string } | null = null;
+	let typing: { id: string; name: string; text: string; arrival: number } | null = null;
 	let settling: ReturnType<typeof setTimeout> | undefined;
 	/** Whether this stay in the box has already cost an undo step: one sketch, one step. */
 	let stepTaken = false;
 	function flushTyped() {
 		clearTimeout(settling);
 		if (!typing) return;
-		const { id, name, text } = typing;
+		const { id, name, text, arrival } = typing;
 		typing = null;
-		// By name too: another circuit loaded meanwhile can hold a part with the same id.
+		// Another circuit loaded meanwhile can hold a part with the same id and name.
+		if (arrival !== app.arrivals) return;
 		const chip = app.schematic.instances.find((i) => i.id === id && i.name === name);
 		// A refusal (the run is locked, say) is shown when the box loses focus and tries again.
 		if (chip && String(chip.params.sketch ?? '') !== text) {
@@ -93,7 +94,7 @@ void loop() {
 	}
 	function type(text: string) {
 		draft = text;
-		typing = { id: instance.id, name: instance.name, text };
+		typing = { id: instance.id, name: instance.name, text, arrival: app.arrivals };
 		clearTimeout(settling);
 		settling = setTimeout(flushTyped, 350);
 	}
@@ -110,6 +111,8 @@ void loop() {
 	function saveSketch(typed = true) {
 		flushTyped();
 		stepTaken = false;
+		// The box can lose focus as it is taken down, with its chip already gone.
+		if (!instance) return true;
 		if (typed && draft === null) return true;
 		if (sketch !== saved) {
 			const refusal = app.setParam(instance.id, 'sketch', sketch);
@@ -162,6 +165,8 @@ void loop() {
 		else if (event.key === 'End') resize(max);
 		else return;
 		event.preventDefault();
+		// The window's handler would move the selected chip with the same arrows.
+		event.stopPropagation();
 	}
 
 	async function compile() {

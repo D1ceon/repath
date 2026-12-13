@@ -3,7 +3,7 @@
 // Match literals before comments so a comment marker inside a string stays a literal. A raw
 // string or a comment left open runs to the end, in one match: not rescanned from each opener.
 const commentsAndLiterals =
-	/R"([^\s()\\]{0,16})\([\s\S]*?(?:\)\1"|$)|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\/\*[\s\S]*?(?:\*\/|$)|\/\/[^\r\n]*/g;
+	/R"([^\s()\\]{0,16})\([\s\S]*?(?:\)\1"|$)|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\/\*[\s\S]*?(?:\*\/|$)|\/\/(?:\\\r?\n|[^\r\n])*/g;
 
 /** Spaces in place of everything but line breaks, so offsets and line numbers stay put. */
 const blank = (text: string) => text.replace(/[^\r\n]/g, ' ');
@@ -548,6 +548,8 @@ function signature(code: string, sketch: string, from: number, to: number): Sign
 	const defaults: Array<[number, number]> = [];
 	const needs = new Set(words(returns));
 	let depth = 0;
+	/** Template arguments open in the type: `Buffer<int, 4>` is one parameter. */
+	let angles = 0;
 	let part = from + open + 1;
 	let equals = -1;
 	const last = from + close;
@@ -556,7 +558,10 @@ function signature(code: string, sketch: string, from: number, to: number): Sign
 		if ('([{'.includes(char)) depth++;
 		else if (')]}'.includes(char)) depth--;
 		else if (char === '=' && depth === 0 && equals === -1 && code[i + 1] !== '=') equals = i;
-		else if (char === ',' && depth === 0) {
+		// Only before a default: after `=`, `<` can as well be a comparison.
+		else if (char === '<' && depth === 0 && equals === -1) angles++;
+		else if (char === '>' && depth === 0 && equals === -1 && angles > 0) angles--;
+		else if (char === ',' && depth === 0 && (angles === 0 || i === last)) {
 			const declarator = code.slice(part, equals === -1 ? i : equals).trim();
 			if (equals !== -1) {
 				defaults.push([equals, i]);

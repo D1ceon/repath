@@ -14,7 +14,6 @@
 		"prepare": "svelte-kit sync || echo ''",
 		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
 		"check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
-		"pretest": "npm run avr -- test",
 		"test": "vitest run",
 		"test:watch": "vitest",
 		"test:e2e": "npm run build && playwright test"

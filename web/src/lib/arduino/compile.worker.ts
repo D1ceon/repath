@@ -153,7 +153,8 @@ function loadRuntime(): Promise<ToolchainRuntime> {
 						get(`${base}${version}/tools/${name}.wasm`, `${name}.wasm`).then(async (response) => {
 							checked(response, `${name}.wasm`, true);
 							// Streaming needs the server to say application/wasm; not every host does.
-							return (response.headers.get('content-type') ?? '').startsWith('application/wasm')
+							// Exactly that type: one with a parameter is refused too.
+							return response.headers.get('content-type')?.trim().toLowerCase() === 'application/wasm'
 								? WebAssembly.compileStreaming(response)
 								: WebAssembly.compile(await response.arrayBuffer());
 						})

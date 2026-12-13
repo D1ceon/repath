@@ -26,11 +26,10 @@ const web = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 // A build that loads the compiler from another address (VITE_COMPILER_URL) has no use for
 // a copy in the site: it would be published beside the page and never read.
-// The mode is the first argument (development, production, test); Vite's own .env files
-// are read as Vite would. Tests always want the local copy.
+// The mode is the first argument (development, production); Vite's own .env files
+// are read as Vite would.
 const mode = process.argv[2] ?? 'production';
-const compilerUrl =
-	mode === 'test' ? '' : (process.env.VITE_COMPILER_URL ?? loadEnv(mode, web, 'VITE_').VITE_COMPILER_URL ?? '');
+const compilerUrl = process.env.VITE_COMPILER_URL ?? loadEnv(mode, web, 'VITE_').VITE_COMPILER_URL ?? '';
 if (compilerUrl.trim()) {
 	rmSync(join(web, 'static', 'avr'), { recursive: true, force: true });
 	console.log('VITE_COMPILER_URL is set: not copying the compiler into the site.');
@@ -56,10 +55,12 @@ const sha256 = (data) => createHash('sha256').update(data).digest('hex');
 
 /** Downloads the pinned release archive if not already cached, checking its SHA-256. */
 async function loadArchive() {
-	if (existsSync(cachedArchive)) {
+	// A bad copy stays until a checked one replaces it: another run may be doing that now.
+	try {
 		const data = readFileSync(cachedArchive);
 		if (sha256(data) === ARCHIVE_SHA256) return data;
-		rmSync(cachedArchive, { force: true });
+	} catch (error) {
+		if (error?.code !== 'ENOENT') throw error;
 	}
 	console.log(`Downloading ${ARCHIVE_NAME} from ${RELEASE_URL}...`);
 	const response = await fetch(RELEASE_URL);
@@ -133,7 +134,12 @@ function withPublishLock(fn) {
 	while (true) {
 		try {
 			mkdirSync(lock);
-			writeFileSync(owner, token);
+			try {
+				writeFileSync(owner, token);
+			} catch (error) {
+				rmSync(lock, { recursive: true, force: true });
+				throw error;
+			}
 			break;
 		} catch (error) {
 			if (error?.code !== 'EEXIST') throw error;
