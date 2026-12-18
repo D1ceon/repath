@@ -317,6 +317,18 @@ because each step is what makes the next one worth having:
       A pin that moves on the box — its port turned round or reordered — has
       its own wire re-routed, but is not checked against a wire end already
       where it lands.
+- [ ] **Sketch editor: a Compile left behind is not stopped** — select another
+      chip while one compiles and it runs on in the worker, and the next Compile
+      waits for it (`compile.ts`).
+- [ ] **Sketch editor: template functions get no prototype** — a `template <…>`
+      function used above its definition must be declared by hand (`signature` in
+      `sketch.ts`).
+- [ ] **Sketch editor: compile notes kept by part id** — "The sketch changed since
+      the last compile" is kept by instance id in a module map, so a part with the
+      same id in the next circuit loaded can inherit it.
+- [ ] **Sketch editor: typing during a run** — while a run holds the circuit, the
+      save 350 ms after each key is refused, and only leaving the box says so; the
+      box should keep the text and save it once the run stops.
 - [ ] **Text labels** — free text anywhere on the drawing, joining nothing.
 - [ ] **Buses** for digital, with `d[7:0]` notation.
 - [ ] **Align and distribute** on a multi-selection.

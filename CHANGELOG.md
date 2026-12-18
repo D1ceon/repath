@@ -20,7 +20,9 @@ and no .hex file to carry across. The sketch is saved with the circuit. Wire,
 SPI, Servo, EEPROM, SoftwareSerial and LiquidCrystal_I2C can be included, so
 the servo, the LED matrix and the 16×2 LCD can be driven from a sketch. The
 first Compile downloads the compiler, about 14 MB, and builds the Arduino core
-for the chip's clock; after that a sketch builds in under a second.
+for the chip's clock. After that, Blink builds in under a second; the libraries
+a sketch includes are built again each time, so one with Wire, SPI and the LCD
+takes about 4 s.
 
 Each Arduino Uno example carries the sketch it runs, so Compile on an example
 builds that example's own program. Set `VITE_COMPILER_URL`
