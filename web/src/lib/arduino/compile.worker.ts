@@ -201,7 +201,7 @@ async function compile({ source, fCpu }: CompileRequest, progress: (stage: 'down
 	if (fresh) progress('download');
 	const loaded = await loadRuntime();
 	downloaded = true;
-	if (fresh) progress('compile');
+	progress('compile');
 
 	const board: Board = { ...loaded.uno, fCpu: `${fCpu}L` };
 	const result = loaded.buildSketch(loaded.toolchain, {

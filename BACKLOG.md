@@ -329,6 +329,11 @@ because each step is what makes the next one worth having:
 - [ ] **Sketch editor: typing during a run** — while a run holds the circuit, the
       save 350 ms after each key is refused, and only leaving the box says so; the
       box should keep the text and save it once the run stops.
+- [ ] **Sketch editor: prototype edge cases** — a prototype can land above an
+      `#include` that declares a type in its signature, or inside a block comment
+      that runs on after a declaration; and `const int a` and `int a` are not
+      matched when default arguments are split between a declaration and the
+      definition.
 - [ ] **Text labels** — free text anywhere on the drawing, joining nothing.
 - [ ] **Buses** for digital, with `d[7:0]` notation.
 - [ ] **Align and distribute** on a multi-selection.

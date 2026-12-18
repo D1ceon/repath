@@ -170,14 +170,20 @@ void LiquidCrystal_I2C::createChar(uint8_t location, uint8_t charmap[]) {
 }
 
 void LiquidCrystal_I2C::createChar(uint8_t location, const char *charmap) {
+	// Rows go in top to bottom, so the address must count up even after rightToLeft().
+	const bool decrement = !(entryFlags_ & IncrementAddress);
+	if (decrement) command(EntryMode | entryFlags_ | IncrementAddress);
 	command(SetCgramAddress | ((location & 0x07) << 3));
 	for (uint8_t row = 0; row < 8; ++row) {
 		write(static_cast<uint8_t>(charmap[row]));
 	}
+	if (decrement) command(EntryMode | entryFlags_);
 }
 
 void LiquidCrystal_I2C::command(uint8_t value) {
 	if (transferByte(value, false) != 0) return;
+	// Clear Display also sets the entry mode to increment.
+	if (value == ClearDisplay) entryFlags_ |= IncrementAddress;
 	// Bit zero is ignored by Return Home.
 	if (value == ClearDisplay || (value & 0xFE) == ReturnHome) {
 		delay(2);
