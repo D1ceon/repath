@@ -15,6 +15,8 @@ import type { CompileReply, CompileRequest } from './compile';
 interface Manifest {
 	version: string;
 	libraries: string[];
+	/** The file name of each tool served under another, as `avr-gxx` for `avr-g++`: see copy-avr.mjs. */
+	tools?: Record<string, string>;
 }
 
 interface Board {
@@ -116,8 +118,9 @@ async function loadModule<T>(path: string, version: string): Promise<T> {
 function loadManifest(): Promise<Manifest> {
 	manifest ??= get(`${base}manifest.json`, 'manifest', { cache: 'no-cache' }).then(async (response) => {
 		const found = (await checked(response, 'manifest', false).json()) as Manifest;
-		// The name of a folder in the build, not a path out of it.
-		if (!/^[0-9a-f]{12}$/.test(String(found?.version))) {
+		// Names of a folder and files in the build, not paths out of it.
+		const files = Object.values(found?.tools ?? {});
+		if (!/^[0-9a-f]{12}$/.test(String(found?.version)) || !files.every((file) => /^[\w-]+$/.test(String(file)))) {
 			throw new Error("The compiler's manifest is not one this page understands. Reload the page and compile again.");
 		}
 		return found;
@@ -129,7 +132,7 @@ function loadManifest(): Promise<Manifest> {
 
 function loadRuntime(): Promise<ToolchainRuntime> {
 	runtime ??= (async () => {
-		const { version, libraries: libraryPaths = [] } = await loadManifest();
+		const { version, libraries: libraryPaths = [], tools: renamed = {} } = await loadManifest();
 		const [toolchainMod, tarMod, arduinoMod] = await Promise.all([
 			loadModule<{
 				createToolchain: (options: { tools: Record<string, unknown>; install: Map<string, Uint8Array> }) => unknown;
@@ -148,10 +151,11 @@ function loadRuntime(): Promise<ToolchainRuntime> {
 		const [toolEntries, installBytes, arduinoBytes, libraryEntries] = await Promise.all([
 			Promise.all(
 				toolchainMod.TOOLS.map(async (name) => {
+					const file = Object.hasOwn(renamed, name) ? renamed[name] : name;
 					const [factoryMod, module] = await Promise.all([
-						loadModule<{ default: unknown }>(`tools/${name}.mjs`, version),
-						get(`${base}${version}/tools/${name}.wasm`, `${name}.wasm`).then(async (response) => {
-							checked(response, `${name}.wasm`, true);
+						loadModule<{ default: unknown }>(`tools/${file}.mjs`, version),
+						get(`${base}${version}/tools/${file}.wasm`, `${file}.wasm`).then(async (response) => {
+							checked(response, `${file}.wasm`, true);
 							// Streaming needs the server to say application/wasm; not every host does.
 							// Exactly that type: one with a parameter is refused too.
 							return response.headers.get('content-type')?.trim().toLowerCase() === 'application/wasm'

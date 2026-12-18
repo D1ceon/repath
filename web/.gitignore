@@ -29,5 +29,6 @@ vite.config.ts.timestamp-*
 /test-results
 /playwright-report
 
-# The in-browser Arduino compiler, copied from node_modules by scripts/copy-avr.mjs.
+# The in-browser Arduino compiler, staged by scripts/copy-avr.mjs, and the release it caches.
 /static/avr
+/.cache

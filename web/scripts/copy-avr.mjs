@@ -1,10 +1,13 @@
 // Puts what the in-browser Arduino compiler fetches under static/avr/, from the
 // pinned repath-sim/avr-toolchain-wasm release and any extra libraries in
-// arduino/libraries. Run before dev, build and test; the output is not committed.
+// arduino/libraries. npm runs it before dev and build; the output is not committed.
 //
 // The files go in static/avr/<version>/, named by a hash of their bytes, and
 // static/avr/manifest.json names that version: a page opened before a deploy
 // then finds its version missing, instead of mixing its files with the new ones.
+//
+// The release archive is cached in web/.cache/avr, which `npm ci` leaves alone. Offline
+// with no cached archive, dev warns and keeps what is staged already; build stops.
 
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -29,6 +32,7 @@ const web = join(dirname(fileURLToPath(import.meta.url)), '..');
 // The mode is the first argument (development, production); Vite's own .env files
 // are read as Vite would.
 const mode = process.argv[2] ?? 'production';
+const dev = mode === 'development';
 const compilerUrl = process.env.VITE_COMPILER_URL ?? loadEnv(mode, web, 'VITE_').VITE_COMPILER_URL ?? '';
 if (compilerUrl.trim()) {
 	rmSync(join(web, 'static', 'avr'), { recursive: true, force: true });
@@ -42,7 +46,7 @@ const ARCHIVE_NAME = `avr-toolchain-wasm-${RELEASE_VERSION}.tar.gz`;
 const RELEASE_URL = `https://github.com/repath-sim/avr-toolchain-wasm/releases/download/${RELEASE_TAG}/${ARCHIVE_NAME}`;
 const ARCHIVE_SHA256 = '849496c2e1f8542cf79d0981dc31bb50e7896b1fc1c7944cf5a0b4a799ed3f9c';
 
-const cacheDir = join(web, 'node_modules', '.cache', 'avr-toolchain-wasm');
+const cacheDir = join(web, '.cache', 'avr');
 const cachedArchive = join(cacheDir, ARCHIVE_NAME);
 const root = join(web, 'static', 'avr');
 /**
@@ -50,6 +54,9 @@ const root = join(web, 'static', 'avr');
  * so a build and a test run at once do not take each other's files away.
  */
 const out = join(root, `.staging-${process.pid}`);
+
+/** An archive that is not the pinned one: never something to go on without. */
+class WrongArchive extends Error {}
 
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
 
@@ -70,7 +77,7 @@ async function loadArchive() {
 	const data = Buffer.from(await response.arrayBuffer());
 	const actual = sha256(data);
 	if (actual !== ARCHIVE_SHA256) {
-		throw new Error(`SHA-256 mismatch for ${ARCHIVE_NAME}: expected ${ARCHIVE_SHA256}, got ${actual}`);
+		throw new WrongArchive(`SHA-256 mismatch for ${ARCHIVE_NAME}: expected ${ARCHIVE_SHA256}, got ${actual}`);
 	}
 	mkdirSync(cacheDir, { recursive: true });
 	const tmp = join(cacheDir, `.${ARCHIVE_NAME}.${process.pid}`);
@@ -101,7 +108,8 @@ function extractTar(tar, dest) {
 		if (type !== 0 && type !== 48) continue; // Regular file only ('\0' or '0').
 		if (!full.startsWith(prefix)) continue;
 		const rel = full.slice(prefix.length);
-		if (!rel || rel.startsWith('/') || rel.split('/').includes('..')) {
+		// Nothing outside `dest`: no absolute path, `..`, drive letter or backslash (a separator on Windows).
+		if (!rel || rel.startsWith('/') || rel.includes('\\') || /^[A-Za-z]:/.test(rel) || rel.split('/').includes('..')) {
 			throw new Error(`Refusing to extract unexpected path from archive: ${full}`);
 		}
 		const target = join(dest, ...rel.split('/'));
@@ -110,6 +118,36 @@ function extractTar(tar, dest) {
 		count++;
 	}
 	return count;
+}
+
+/**
+ * A served name for each tool whose file name sirv, the server behind `vite preview`, would refuse:
+ * it takes `+.` for the start of a dotfile, so `avr-g++.wasm` is a 404 there. The manifest maps each
+ * tool to its file; other hosts may refuse such names too. Any other unusual name stops the copy.
+ */
+function renameTools(dir) {
+	const files = {};
+	const tools = join(dir, 'tools');
+	for (const file of readdirSync(tools)) {
+		if (!file.includes('+')) continue;
+		const tool = file.replace(/\.(mjs|wasm)$/, '');
+		const served = tool.replaceAll('+', 'x');
+		const renamed = file.replace(tool, served);
+		if (existsSync(join(tools, renamed))) throw new Error(`Cannot rename tools/${file}: tools/${renamed} exists`);
+		renameSync(join(tools, file), join(tools, renamed));
+		files[tool] = served;
+	}
+	const walk = (at) => {
+		for (const entry of readdirSync(at, { withFileTypes: true })) {
+			const path = join(at, entry.name);
+			if (!/^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(entry.name)) {
+				throw new Error(`Cannot serve ${relative(dir, path)}: rename it in copy-avr.mjs`);
+			}
+			if (entry.isDirectory()) walk(path);
+		}
+	};
+	walk(dir);
+	return files;
 }
 
 /** How long to wait for another run's publish lock before giving up (ms). */
@@ -170,10 +208,22 @@ function withPublishLock(fn) {
 }
 
 async function main() {
-	const archive = await loadArchive();
+	let archive;
+	try {
+		archive = await loadArchive();
+	} catch (error) {
+		if (!dev || error instanceof WrongArchive) throw error;
+		// Offline, say: the dev server can start without the compiler, and keeps one staged before.
+		const next = existsSync(join(root, 'manifest.json'))
+			? 'Using the compiler already in static/avr.'
+			: 'Compile will not work until this succeeds.';
+		console.warn(`Could not get ${ARCHIVE_NAME}: ${error.message}\n${next}`);
+		return;
+	}
 	rmSync(out, { recursive: true, force: true });
 	mkdirSync(out, { recursive: true });
 	const extracted = extractTar(gunzipSync(archive), out);
+	const tools = renameTools(out);
 
 	// Extra libraries compiled from source in the browser, each under libraries/<name>/.
 	const libraries = [];
@@ -196,7 +246,8 @@ async function main() {
 
 	const listing = {
 		release: `repath-sim/avr-toolchain-wasm@${RELEASE_TAG}`,
-		libraries
+		libraries,
+		tools
 	};
 
 	// The bytes of everything served, so an edited library or a new release
