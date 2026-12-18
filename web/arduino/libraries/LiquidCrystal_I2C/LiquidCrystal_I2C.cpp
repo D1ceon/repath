@@ -133,23 +133,19 @@ void LiquidCrystal_I2C::scrollDisplayRight() {
 }
 
 void LiquidCrystal_I2C::leftToRight() {
-	entryFlags_ |= IncrementAddress;
-	command(EntryMode | entryFlags_);
+	command(EntryMode | (entryFlags_ | IncrementAddress));
 }
 
 void LiquidCrystal_I2C::rightToLeft() {
-	entryFlags_ &= ~IncrementAddress;
-	command(EntryMode | entryFlags_);
+	command(EntryMode | (entryFlags_ & ~IncrementAddress));
 }
 
 void LiquidCrystal_I2C::autoscroll() {
-	entryFlags_ |= ShiftOnWrite;
-	command(EntryMode | entryFlags_);
+	command(EntryMode | (entryFlags_ | ShiftOnWrite));
 }
 
 void LiquidCrystal_I2C::noAutoscroll() {
-	entryFlags_ &= ~ShiftOnWrite;
-	command(EntryMode | entryFlags_);
+	command(EntryMode | (entryFlags_ & ~ShiftOnWrite));
 }
 
 void LiquidCrystal_I2C::noBacklight() {
